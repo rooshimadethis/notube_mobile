@@ -230,9 +230,11 @@ class _SourcePreviewState extends State<_SourcePreview> {
   }
 
   Future<List<FeedItem>> _loadArticles({bool refresh = false}) async {
-    final articles = await _service.fetchFeeds([
-      widget.source,
-    ], forceRefresh: refresh);
+    final articles = await _service.fetchFeeds(
+      [widget.source],
+      forceRefresh: refresh,
+      persist: false,
+    );
     final seen = <String>{};
     return articles.where((article) => seen.add(article.link)).toList();
   }

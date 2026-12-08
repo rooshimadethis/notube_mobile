@@ -10,6 +10,7 @@ class FeedItem {
   final String? sourceIconUrl;
 
   final String category;
+  final bool isNegative;
 
   FeedItem({
     required this.title,
@@ -22,6 +23,7 @@ class FeedItem {
     required this.category,
     this.imageUrl,
     this.sourceIconUrl,
+    this.isNegative = false,
   });
 
   @override

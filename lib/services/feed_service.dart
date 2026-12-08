@@ -2,7 +2,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:sentiment_dart/sentiment_dart.dart';
-// import 'package:ml_sentiment_simple/ml_sentiment_simple.dart';
 import 'package:xml/xml.dart';
 
 import 'dart:developer' as developer;
@@ -11,7 +10,6 @@ import 'dart:convert';
 import 'dart:async';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// import 'sentiment_ai_service.dart'; // Disabled - native library issues
 import '../models/feed_item.dart';
 import '../models/feed_source.dart';
 import '../models/feed_cache.dart';
@@ -28,12 +26,6 @@ class FeedService {
 
   final http.Client _client;
   late final _smallWeb = SmallWebDiscovery(_client);
-  // final SentimentAiService _aiService = SentimentAiService(); // Disabled
-  // bool _aiInitialized = false; // Disabled
-
-  // Cache for feed URLs to avoid re-parsing OPML constantly if not needed
-  // But for now we just load every time or rely on caller to manage state
-
   static const String _feedPreferencesKey = 'feed_preferences';
   static const String _customSourcesKey = 'custom_feed_sources';
   static const _previousFeedUrls = {
@@ -42,7 +34,16 @@ class FeedService {
     'https://news.ycombinator.com/rss': 'http://news.ycombinator.com/rss',
   };
   Future<void> _sourceWrites = Future.value();
-  static const String _readArticlesKey = 'read_articles';
+  static const _readArticlesKey = 'read_articles';
+  static const _skippedArticlesKey = 'skipped_articles';
+  static const _hideNegativeKey = 'hide_negative_articles';
+  static const _diskCacheKey = 'article_feed_cache_v1';
+  // A single publisher cannot take the entire offline budget.
+  static const _diskCacheBudget = 2 * 1024 * 1024;
+  static const _diskSourceBudget =
+      32 * 1024; // UTF-16 code units before encoding.
+  final Map<String, String> _diskRecords = {};
+  Future<void>? _cacheLoad;
 
   // Limit strictly to keep 'markArticleAsRead' fast (disk write on every tap).
   // 2000 is safe because RSS feeds usually rotate content (drop old items)
@@ -54,51 +55,137 @@ class FeedService {
   final Map<String, Future<void>> _pendingFetches = {};
 
   final Set<String> _readArticleUrls = {};
-  bool _readArticlesLoaded = false;
+  final Set<String> _skippedArticleUrls = {};
+  Future<void>? _historyLoad;
+  bool _hideNegative = true;
 
   // Smart TTL: Check for updates after 1 hour.
   // Since we use Conditional GETs (ETag), checks are cheap!
   static const Duration _cacheTtl = Duration(hours: 1);
 
-  Future<void> loadReadArticles() async {
-    if (_readArticlesLoaded) return;
+  Future<void> loadReadArticles() => _historyLoad ??= _loadArticlePreferences();
 
+  Future<void> _loadArticlePreferences() async {
     final prefs = await SharedPreferences.getInstance();
-    final List<String>? saved = prefs.getStringList(_readArticlesKey);
-    if (saved != null) {
-      _readArticleUrls.addAll(saved);
+    _readArticleUrls.addAll(prefs.getStringList(_readArticlesKey) ?? []);
+    _skippedArticleUrls.addAll(prefs.getStringList(_skippedArticlesKey) ?? []);
+    _hideNegative = prefs.getBool(_hideNegativeKey) ?? true;
+  }
+
+  bool get hideNegative => _hideNegative;
+
+  Future<void> setHideNegative(bool value) async {
+    await loadReadArticles();
+    final prefs = await SharedPreferences.getInstance();
+    if (!await prefs.setBool(_hideNegativeKey, value)) {
+      throw StateError('Couldn’t save the article filter.');
     }
-    _readArticlesLoaded = true;
+    _hideNegative = value;
+  }
+
+  bool isArticleRead(String url) => _readArticleUrls.contains(url);
+
+  bool isArticleSkipped(String url) => _skippedArticleUrls.contains(url);
+
+  Future<void> markArticlesAsSkipped(Iterable<String> urls) async {
+    await loadReadArticles();
+    final length = _skippedArticleUrls.length;
+    _skippedArticleUrls.addAll(urls.where((url) => !isArticleRead(url)));
+    if (_skippedArticleUrls.length != length) {
+      await _saveHistory(_skippedArticlesKey, _skippedArticleUrls);
+    }
   }
 
   Future<void> markArticleAsRead(String url) async {
-    if (!_readArticlesLoaded) await loadReadArticles();
-
-    if (_readArticleUrls.contains(url)) return; // Already read
-
-    _readArticleUrls.add(url);
-
-    // Enforce max history size (FIFO)
-    if (_readArticleUrls.length > _maxReadHistory) {
-      final first = _readArticleUrls.first;
-      _readArticleUrls.remove(first);
+    await loadReadArticles();
+    if (_readArticleUrls.add(url)) {
+      await _saveHistory(_readArticlesKey, _readArticleUrls);
     }
-
-    // Save to disk
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(_readArticlesKey, _readArticleUrls.toList());
   }
 
   Future<void> markArticleAsUnread(String url) async {
-    if (!_readArticlesLoaded) await loadReadArticles();
+    await loadReadArticles();
+    final wasRead = _readArticleUrls.remove(url);
+    final wasSkipped = _skippedArticleUrls.remove(url);
+    await Future.wait([
+      if (wasRead) _saveHistory(_readArticlesKey, _readArticleUrls),
+      if (wasSkipped) _saveHistory(_skippedArticlesKey, _skippedArticleUrls),
+    ]);
+  }
 
-    if (!_readArticleUrls.contains(url)) return; // Already unread
-
-    _readArticleUrls.remove(url);
-
-    // Save to disk
+  Future<void> _saveHistory(String key, Set<String> urls) async {
+    while (urls.length > _maxReadHistory) {
+      urls.remove(urls.first);
+    }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(_readArticlesKey, _readArticleUrls.toList());
+    if (!await prefs.setStringList(key, urls.toList())) {
+      throw StateError('Couldn’t save article history.');
+    }
+  }
+
+  Future<void> _loadDiskCache() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final record in prefs.getStringList(_diskCacheKey) ?? <String>[]) {
+        try {
+          final json = jsonDecode(record) as Map<String, dynamic>;
+          final url = json['url'] as String;
+          _cache[url] = FeedCacheEntry.fromJson(json, url);
+          _diskRecords[url] = record;
+        } catch (_) {
+          // One invalid entry must not discard other publishers' cached articles.
+        }
+      }
+    } catch (error) {
+      developer.log('Couldn’t restore the article cache: $error');
+    }
+  }
+
+  Future<void> _saveCacheEntry(String url, FeedCacheEntry entry) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final newest = entry.items.toList();
+      _sortItems(newest);
+      var count = newest.length;
+      var record = jsonEncode(entry.toJson(url, newest, complete: true));
+      while (record.length > _diskSourceBudget && count > 0) {
+        if (count == 1) {
+          // One individually oversized article must not crowd out its publisher.
+          newest.removeAt(0);
+          count = newest.length;
+        } else {
+          count = (count * _diskSourceBudget ~/ record.length).clamp(
+            1,
+            count - 1,
+          );
+        }
+        record = jsonEncode(
+          entry.toJson(url, newest.sublist(0, count), complete: false),
+        );
+      }
+      // A truncated snapshot still renders offline, but a new process must
+      // fetch the full feed before trusting its TTL or conditional validators.
+      _diskRecords.remove(url);
+      if (record.length <= _diskSourceBudget &&
+          (count > 0 || entry.items.isEmpty)) {
+        _diskRecords[url] = record;
+      }
+      var size = _diskRecords.values.fold(
+        0,
+        (sum, record) => sum + record.length,
+      );
+      while (size > _diskCacheBudget) {
+        size -= _diskRecords.remove(_diskRecords.keys.first)!.length;
+      }
+      if (!await prefs.setStringList(
+        _diskCacheKey,
+        _diskRecords.values.toList(),
+      )) {
+        throw StateError('Disk cache write failed.');
+      }
+    } catch (error) {
+      developer.log('Couldn’t save the article cache: $error');
+    }
   }
 
   Future<List<FeedSource>> loadFeedSources() async {
@@ -279,33 +366,41 @@ class FeedService {
     return sources;
   }
 
-  bool isArticleRead(String url) {
-    if (!_readArticlesLoaded) return false;
-    return _readArticleUrls.contains(url);
-  }
-
   Stream<List<FeedItem>> fetchFeedsStream(
     List<FeedSource> sources, {
     bool forceRefresh = false,
+    bool applyMoodFilter = true,
+    bool persist = true,
   }) {
     final controller = StreamController<List<FeedItem>>();
     // Start fetching without awaiting, so we return the stream immediately
-    _startStreamFetching(sources, forceRefresh, controller);
+    _startStreamFetching(
+      sources,
+      forceRefresh,
+      applyMoodFilter,
+      persist,
+      controller,
+    );
     return controller.stream;
   }
 
   Future<void> _startStreamFetching(
     List<FeedSource> sources,
     bool forceRefresh,
+    bool applyMoodFilter,
+    bool persist,
     StreamController<List<FeedItem>> controller,
   ) async {
     try {
-      await loadReadArticles();
+      await Future.wait([loadReadArticles(), _cacheLoad ??= _loadDiskCache()]);
 
       List<FeedItem> cachedItems() {
         final items = [
           for (final source in sources) ...?_cache[source.url]?.items,
         ];
+        if (applyMoodFilter && hideNegative) {
+          items.removeWhere((item) => item.isNegative);
+        }
         _sortItems(items);
         return items;
       }
@@ -317,12 +412,17 @@ class FeedService {
           final cached = _cache[source.url];
           if (!forceRefresh &&
               cached != null &&
+              cached.complete &&
               DateTime.now().difference(cached.timestamp) < _cacheTtl) {
+            if (persist && !_diskRecords.containsKey(source.url)) {
+              await _saveCacheEntry(source.url, cached);
+            }
             return true;
           }
           try {
             await _refreshSource(source);
             if (!controller.isClosed) controller.add(cachedItems());
+            if (persist) await _saveCacheEntry(source.url, _cache[source.url]!);
             return true;
           } catch (error) {
             developer.log('Error refreshing ${source.title}: $error');
@@ -353,27 +453,39 @@ class FeedService {
 
   void _sortItems(List<FeedItem> items) {
     items.sort((a, b) {
-      if (a.publishedDate == null && b.publishedDate == null) return 0;
-      if (a.publishedDate == null) return 1;
-      if (b.publishedDate == null) return -1;
-      return b.publishedDate!.compareTo(a.publishedDate!);
+      final byDate = switch ((a.publishedDate, b.publishedDate)) {
+        (final DateTime first, final DateTime second) => second.compareTo(
+          first,
+        ),
+        (null, final DateTime _) => 1,
+        (final DateTime _, null) => -1,
+        _ => 0,
+      };
+      return byDate != 0 ? byDate : a.link.compareTo(b.link);
     });
   }
 
   Future<List<FeedItem>> fetchFeeds(
     List<FeedSource> sources, {
     bool forceRefresh = false,
-  }) => fetchFeedsStream(sources, forceRefresh: forceRefresh).last;
+    bool persist = true,
+  }) => fetchFeedsStream(
+    sources,
+    forceRefresh: forceRefresh,
+    persist: persist,
+  ).last;
 
   Future<void> _fetchAndUpdateCache(FeedSource source) async {
     final cached = _cache[source.url];
     final result = await _fetchFeed(
       source,
-      etag: cached?.etag,
-      lastModified: cached?.lastModified,
+      etag: cached?.complete == true ? cached?.etag : null,
+      lastModified: cached?.complete == true ? cached?.lastModified : null,
     );
 
-    if (result.status == FetchStatus.notModified && cached != null) {
+    if (result.status == FetchStatus.notModified &&
+        cached != null &&
+        cached.complete) {
       _cache[source.url] = FeedCacheEntry(
         items: cached.items,
         timestamp: DateTime.now(),
@@ -424,7 +536,7 @@ class FeedService {
       if (response.statusCode == 304) {
         return FetchResult.notModified();
       } else if (response.statusCode == 200) {
-        final items = await compute(_parseAndFilterFeed, {
+        final items = await compute(_parseFeed, {
           'xml': _decodeFeed(response),
           'url': source.url,
           'baseUrl': baseUrl,
@@ -459,98 +571,24 @@ String _decodeFeed(http.Response response) {
   }
 }
 
-// Negative keywords that strongly suggest "negative emotion" (Tragedy, Violence, Crime)
-/*
-const Set<String> _negativeKeywords = {
-  'murder', 'kill', 'killed', 'killing', 'death', 'dead', 'died', 'fatal',
-  'crash', 'suicide', 'massacre', 'terror', 'terrorist', 'bomb', 'attack',
-  'assault', 'rape', 'sexual', 'victim', 'tragedy', 'disaster', 'collapse',
-  'hostage', 'execution', 'torture', 'genocide', 'slaughter', 'bloodbath',
-  'scandal', 'jail', 'prison', 'arrested', 'fraud', 'corrupt', 'cancer',
-  'shooting', 'stabbed', 'violent', 'war', 'battle', 'casualty',
-};
-*/
-
-// Create a singleton-like analyzer with our custom negative words
-// This runs in pure Dart with zero native dependencies!
-/*
-SentimentAnalyzer _createSentimentAnalyzer() {
-  return SentimentAnalyzer(
-    lexicon: WordSentimentLexicon(
-      language: LexiconLanguage.english,
-      customNegativeWords: _negativeKeywords,
-    ),
-  );
+// The existing AFINN threshold is evaluated once during parsing. Cached articles
+// keep the result so toggling the mood filter never needs a network request.
+bool _isNegative(String title, String description) {
+  try {
+    return Sentiment.analysis('$title. $description', emoji: true).score < -2;
+  } catch (_) {
+    return false;
+  }
 }
-*/
 
-// Top-level function for compute
-List<FeedItem> _parseAndFilterFeed(Map<String, dynamic> args) {
+List<FeedItem> _parseFeed(Map<String, dynamic> args) {
   final xmlString = args['xml'] as String;
   final feedUrl = args['url'] as String;
   final category = args['category'] as String;
   final sourceIconUrl = args['iconUrl'] as String?;
   final baseUrl = args['baseUrl'] as Uri;
 
-  final items = _parseFeedXml(
-    xmlString,
-    feedUrl,
-    baseUrl,
-    category,
-    sourceIconUrl,
-  );
-
-  // Create ML sentiment analyzer with custom negative words
-  // final mlAnalyzer = _createSentimentAnalyzer();
-
-  // Filter out negative sentiment
-  return items.where((item) {
-    final text = "${item.title}. ${item.description}";
-
-    try {
-      // 1. Check strict keywords first (fast path) - using word boundaries
-      // 1. Keyword search DISABLED per user request (relying on ML/AFINN context)
-      /*
-      for (final word in _negativeKeywords) {
-        // Use regex word boundary \b to match whole words only
-        // e.g., "war" won't match "software"
-        final wordPattern = RegExp(r'\b' + word + r'\b', caseSensitive: false);
-        if (wordPattern.hasMatch(lowerText)) {
-          developer.log('👻 FILTERED (Keyword "$word"): "${item.title}" ${item.description}');
-          return false;
-        }
-      }
-      */
-
-      // 2. ML disabled per user request
-      /*
-      // Use ml_sentiment_simple for ML-based analysis (pure Dart, no native deps)
-      final mlResult = mlAnalyzer.analyze(text);
-      
-      // Filter if ML score is negative (score ranges from -1 to 1)
-      if (mlResult.score < 0) {
-        developer.log('🤖 ML FILTERED: "${item.title}" (Score: ${mlResult.score}, Label: ${mlResult.label})');
-        return false;
-      }
-      */
-
-      // 3. Use sentiment_dart (AFINN-165)
-      final afinnResult = Sentiment.analysis(text, emoji: true);
-
-      // Only filter if AFINN score is significantly negative
-      if (afinnResult.score < -2) {
-        developer.log(
-          '📊 AFINN FILTERED: "${item.title}" (Score: ${afinnResult.score})',
-        );
-        return false;
-      }
-
-      return true; // Keep the article
-    } catch (e) {
-      // On error, keep the article
-      return true;
-    }
-  }).toList();
+  return _parseFeedXml(xmlString, feedUrl, baseUrl, category, sourceIconUrl);
 }
 
 List<FeedItem> _parseFeedXml(
@@ -593,7 +631,12 @@ List<FeedItem> _parseRss(
     final link = _articleUrl(baseUrl, _child(node, 'link')?.innerText);
     if (link == null) continue;
     final description = _child(node, 'description')?.innerText ?? '';
-    final pubDateStr = _child(node, 'pubDate')?.innerText;
+    final pubDateStr =
+        _child(node, 'pubDate')?.innerText ??
+        node
+            .findElements('date', namespace: 'http://purl.org/dc/elements/1.1/')
+            .firstOrNull
+            ?.innerText;
 
     DateTime? pubDate;
     if (pubDateStr != null) {
@@ -643,11 +686,14 @@ List<FeedItem> _parseRss(
       }
     }
 
+    final cleanTitle = _cleanText(title);
+    final cleanDescription = _cleanText(description);
     items.add(
       FeedItem(
-        title: _cleanText(title),
+        title: cleanTitle,
         link: link,
-        description: _cleanText(description),
+        description: cleanDescription,
+        isNegative: _isNegative(cleanTitle, cleanDescription),
         publishedDate: pubDate,
         source: _cleanText(sourceTitle),
         sourceUrl: sourceUrl,
@@ -734,11 +780,14 @@ List<FeedItem> _parseAtom(
       }
     }
 
+    final cleanTitle = _cleanText(title);
+    final cleanDescription = _cleanText(description);
     items.add(
       FeedItem(
-        title: _cleanText(title),
+        title: cleanTitle,
         link: link,
-        description: _cleanText(description),
+        description: cleanDescription,
+        isNegative: _isNegative(cleanTitle, cleanDescription),
         publishedDate: pubDate,
         source: _cleanText(feedTitle),
         sourceUrl: sourceUrl,
@@ -766,22 +815,26 @@ String? _articleUrl(Uri base, String? value) {
   return target.toString();
 }
 
+final _rssNumericZone = RegExp(r' ([+-])(\d{2}):?(\d{2})$');
+
 DateTime? _parseDate(String dateStr) {
-  // Try standard RFC822/1123
+  final value = dateStr.trim();
+  final iso = DateTime.tryParse(value);
+  if (iso != null) return iso;
+
   try {
-    return HttpDate.parse(dateStr);
-  } catch (_) {}
-
-  // Try parsing with Intl if needed, or simple DateFormat
-  // Most RSS feeds use RFC822: "Mon, 25 Dec 2023 12:00:00 GMT"
-  // Dart's HttpDate handles this.
-
-  // Sometimes it's ISO8601
-  try {
-    return DateTime.parse(dateStr);
-  } catch (_) {}
-
-  return null;
+    final zone = _rssNumericZone.firstMatch(value);
+    if (zone == null) return HttpDate.parse(value);
+    final hours = int.parse(zone[2]!);
+    final minutes = int.parse(zone[3]!);
+    if (hours > 23 || minutes > 59) return null;
+    // HttpDate accepts literal GMT. Parse the wall time, then apply the RSS offset.
+    final wallTime = HttpDate.parse('${value.substring(0, zone.start)} GMT');
+    final offset = Duration(hours: hours, minutes: minutes);
+    return zone[1] == '+' ? wallTime.subtract(offset) : wallTime.add(offset);
+  } on HttpException {
+    return null;
+  }
 }
 
 String _cleanText(String text) {

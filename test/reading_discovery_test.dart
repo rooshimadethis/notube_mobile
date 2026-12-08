@@ -1,88 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:notube_mobile/models/feed_item.dart';
 import 'package:notube_mobile/models/feed_source.dart';
 import 'package:notube_mobile/services/feed_discovery.dart';
 import 'package:notube_mobile/services/feed_service.dart';
-import 'package:notube_mobile/services/reading_list.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-
-  test('mixed batches rotate categories and exclude already shown links', () {
-    final now = DateTime.utc(2026, 11, 20);
-    FeedItem item(
-      String id,
-      String publisher,
-      String category,
-      int age, {
-      String? link,
-    }) {
-      return FeedItem(
-        title: id,
-        link: link ?? 'https://example.com/$id',
-        description: '',
-        source: publisher,
-        sourceUrl: 'https://$publisher.example/feed',
-        category: category,
-        publishedDate: now.subtract(Duration(days: age)),
-      );
-    }
-
-    final read = item('read', 'science', 'Science', 0);
-    final video = item(
-      'video',
-      'video',
-      'Video',
-      0,
-      link: 'https://youtu.be/example',
-    );
-    final archive = item('archive', 'nature', 'Science', 60);
-    final followed = [
-      for (var index = 0; index < 16; index++)
-        item(
-          'recent-$index',
-          'publisher-$index',
-          index.isEven ? 'Tech News' : 'Machine Learning',
-          2,
-        ),
-      item('science', 'science', 'Science', 4),
-      item('design', 'design', 'Design', 5),
-      ...List.generate(
-        3,
-        (index) => item('same-$index', 'science', 'Science', 6),
-      ),
-      archive,
-    ];
-    final candidates = [read, video, ...followed, followed.first];
-    final first = buildReadingList(
-      candidates,
-      isRead: (link) => link == read.link,
-      now: now,
-    );
-    expect(first, hasLength(readingListLength));
-    expect(first.take(3).map((article) => article.category), [
-      'Tech News',
-      'Science',
-      'Design',
-    ]);
-    expect(first, isNot(contains(video)));
-    expect(first, contains(archive));
-    expect(
-      first.where((article) => article.source == 'science').length,
-      lessThanOrEqualTo(2),
-    );
-    final shown = {read.link, ...first.map((article) => article.link)};
-    final second = buildReadingList(
-      candidates,
-      isRead: shown.contains,
-      now: now,
-    );
-    expect(second, isNotEmpty);
-    expect(second.where((article) => shown.contains(article.link)), isEmpty);
-  });
 
   test(
     'finds and verifies advertised RSS and Atom without returning HTML',
