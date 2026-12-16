@@ -1,8 +1,17 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/feed_item.dart';
+import '../models/saved_article.dart';
+import '../services/auth_service.dart';
 import '../services/feed_service.dart';
+import '../services/firestore_service.dart';
 import '../widgets/feed_article_card.dart';
 import 'feed_source_screen.dart';
 import 'settings_screen.dart';
@@ -14,30 +23,71 @@ class FeedScreen extends StatefulWidget {
     required this.sourceRevision,
     required this.onSourcesChanged,
     this.feedService,
+    this.authService,
+    this.firestoreService,
   });
 
   final int sourceRevision;
   final VoidCallback onSourcesChanged;
   final FeedService? feedService;
+  final AuthService? authService;
+  final FirestoreService? firestoreService;
 
   @override
   State<FeedScreen> createState() => _FeedScreenState();
 }
 
-enum _ArticleAction { hide, toggleRead, expand }
+enum _ArticleAction { hide, toggleRead, expand, remove }
 
 enum _FeedAction { moodFilter, settings }
 
+sealed class _TimelineRow {
+  const _TimelineRow(this.key);
+
+  final String key;
+}
+
+final class _ArticleRow extends _TimelineRow {
+  _ArticleRow(this.item, {this.inGroup = false})
+    : super('article:${item.link}');
+
+  final FeedItem item;
+  final bool inGroup;
+}
+
+final class _FoldedGroupRow extends _TimelineRow {
+  _FoldedGroupRow({required this.items, required this.expanded})
+    : super('group:${items.first.link}');
+
+  final List<FeedItem> items;
+  final bool expanded;
+}
+
 class _FeedScreenState extends State<FeedScreen> {
+  static const _savedCachePrefix = 'saved_articles_cache_v1:';
+
   late final _feedService = widget.feedService ?? FeedService();
+  late final AuthService? _authService;
+  late final FirestoreService? _firestoreService;
   final _scrollController = ScrollController();
   final _sliverKey = GlobalKey();
   final _passed = <String>{};
   final _newerLinks = <String>{};
+  // Tracks which folded runs are currently expanded by member links so the
+  // open state survives prepends or splitting a run when one item is unread.
+  final _expandedFoldedLinks = <String>{};
+  StreamSubscription<User?>? _authSubscription;
+  StreamSubscription<List<SavedArticle>>? _savedSubscription;
+  String? _currentUserId;
+  int _savedLoadToken = 0;
+  List<SavedArticle> _savedArticles = [];
+  Map<String, SavedArticle> _savedByUrl = {};
+  List<SavedArticle> _unreadSavedArticles = [];
   List<FeedItem> _articles = [];
   List<FeedItem> _visibleArticles = [];
-  List<FeedItem> _renderedArticles = const [];
-  Map<String, int> _visibleIndexes = {};
+  List<_TimelineRow> _rows = const [];
+  List<_TimelineRow> _renderedRows = const [];
+  Map<String, int> _rowIndexes = {};
   List<FeedItem>? _pendingArticles;
   bool _loading = true;
   bool _failed = false;
@@ -47,9 +97,23 @@ class _FeedScreenState extends State<FeedScreen> {
   int _scrollId = 0;
   int _refreshId = 0;
 
+  T? _maybeRead<T>() {
+    try {
+      return Provider.of<T>(context, listen: false);
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _authService = widget.authService ?? _maybeRead<AuthService>();
+    _firestoreService = widget.firestoreService ?? _maybeRead<FirestoreService>();
+    if (_authService != null) {
+      _onAuthChanged(_authService.currentUser);
+      _authSubscription = _authService.user.listen(_onAuthChanged);
+    }
     _load();
   }
 
@@ -61,8 +125,85 @@ class _FeedScreenState extends State<FeedScreen> {
 
   @override
   void dispose() {
+    _authSubscription?.cancel();
+    _savedSubscription?.cancel();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onAuthChanged(User? user) {
+    final uid = user?.uid;
+    if (uid == _currentUserId && (uid == null || _savedSubscription != null)) {
+      return;
+    }
+    _currentUserId = uid;
+    final token = ++_savedLoadToken;
+    _savedSubscription?.cancel();
+    _savedSubscription = null;
+
+    if (uid == null) {
+      if (_savedArticles.isNotEmpty) {
+        _applySavedArticles(const []);
+      }
+      return;
+    }
+
+    _loadSavedArticlesForUser(uid, token);
+  }
+
+  Future<void> _loadSavedArticlesForUser(String uid, int token) async {
+    var streamDelivered = false;
+
+    if (_firestoreService != null) {
+      _savedSubscription = _firestoreService.watchSavedArticles(uid).listen(
+        (items) {
+          if (!mounted || token != _savedLoadToken) return;
+          streamDelivered = true;
+          _applySavedArticles(items);
+          _cacheSavedArticles(uid, items);
+        },
+        onError: (_) {
+          // Keep cached saved articles if snapshot listener errors offline.
+        },
+      );
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted || token != _savedLoadToken || streamDelivered) return;
+      final raw = prefs.getString('$_savedCachePrefix$uid');
+      if (raw != null) {
+        final decoded = jsonDecode(raw);
+        final cached = FirestoreService.parseSavedArticles(decoded);
+        if (cached.isNotEmpty && !streamDelivered) {
+          _applySavedArticles(cached);
+        }
+      }
+    } catch (_) {
+      // Ignore cache read/decode errors.
+    }
+  }
+
+  Future<void> _cacheSavedArticles(String uid, List<SavedArticle> items) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        '$_savedCachePrefix$uid',
+        jsonEncode(items.map((item) => item.toMap()).toList()),
+      );
+    } catch (_) {
+      // Ignore cache write errors.
+    }
+  }
+
+  void _applySavedArticles(List<SavedArticle> items) {
+    _savedArticles = List<SavedArticle>.from(items);
+    _savedByUrl = {for (final item in _savedArticles) item.url: item};
+    _unreadSavedArticles =
+        _savedArticles.where((item) => !item.read).toList(growable: false);
+    if (mounted) {
+      _updateTimeline(_articles, stageNewer: false);
+    }
   }
 
   Future<void> _load({bool refresh = false}) async {
@@ -72,6 +213,16 @@ class _FeedScreenState extends State<FeedScreen> {
       _failed = false;
       _pendingArticles = null;
     });
+    if (refresh && _currentUserId != null && _firestoreService != null) {
+      final uid = _currentUserId!;
+      unawaited(
+        _firestoreService.getSavedArticles(uid).then((items) {
+          if (!mounted || uid != _currentUserId) return;
+          _applySavedArticles(items);
+          _cacheSavedArticles(uid, items);
+        }, onError: (_) {}),
+      );
+    }
     try {
       final sources = await _feedService.loadFeedSources();
       final preferences = await _feedService.getFeedPreferences();
@@ -107,11 +258,52 @@ class _FeedScreenState extends State<FeedScreen> {
   void _setArticles(List<FeedItem> articles) {
     _articles = articles;
     _newerLinks.retainAll(articles.map((item) => item.link));
+    final unreadSavedUrls = _unreadSavedArticles.map((s) => s.url).toSet();
+    final rssUrls = <String>{for (final item in articles) item.link};
+    final readSavedItems = <FeedItem>[
+      for (final saved in _savedArticles)
+        if (saved.read && !rssUrls.contains(saved.url)) saved.toFeedItem(),
+    ];
+    final combined = <FeedItem>[
+      for (final item in articles)
+        if (!unreadSavedUrls.contains(item.link)) item,
+    ];
+    if (readSavedItems.isNotEmpty) {
+      readSavedItems.sort((a, b) {
+        final byDate = switch ((a.publishedDate, b.publishedDate)) {
+          (final DateTime first, final DateTime second) => second.compareTo(
+            first,
+          ),
+          (null, final DateTime _) => 1,
+          (final DateTime _, null) => -1,
+          _ => 0,
+        };
+        return byDate != 0 ? byDate : a.link.compareTo(b.link);
+      });
+      for (final savedItem in readSavedItems) {
+        final savedDate = savedItem.publishedDate;
+        var insertAt = combined.length;
+        if (savedDate != null) {
+          for (var i = 0; i < combined.length; i++) {
+            final itemDate = combined[i].publishedDate;
+            if (itemDate == null || itemDate.isBefore(savedDate)) {
+              insertAt = i;
+              break;
+            }
+          }
+        }
+        combined.insert(insertAt, savedItem);
+      }
+    }
+
     final seen = <String>{};
-    final eligible = articles
+    final eligible = combined
         .where(
           (item) =>
-              (!_feedService.hideNegative || !item.isNegative) &&
+              (!_feedService.hideNegative ||
+                  !item.isNegative ||
+                  SavedArticle.isSavedItem(item) ||
+                  _savedByUrl.containsKey(item.link)) &&
               seen.add(item.link),
         )
         .toList();
@@ -122,10 +314,95 @@ class _FeedScreenState extends State<FeedScreen> {
       _newerLinks.clear();
       _visibleArticles = eligible;
     }
-    _visibleIndexes = {
-      for (var index = 0; index < _visibleArticles.length; index++)
-        _visibleArticles[index].link: index,
-    };
+    _rebuildRows();
+  }
+
+  bool _isItemRead(FeedItem item) {
+    final saved = _savedByUrl[item.link];
+    if (saved != null) return saved.read;
+    return _feedService.isArticleRead(item.link);
+  }
+
+  bool _isFolded(FeedItem item) {
+    if (_isItemRead(item)) return true;
+    return !SavedArticle.isSavedItem(item) &&
+        !_savedByUrl.containsKey(item.link) &&
+        _feedService.isArticleSkipped(item.link);
+  }
+
+  void _rebuildRows() {
+    final activeFoldedLinks = <String>{};
+    final rows = <_TimelineRow>[];
+    var index = 0;
+    while (index < _visibleArticles.length) {
+      final item = _visibleArticles[index];
+      if (!_isFolded(item)) {
+        rows.add(_ArticleRow(item));
+        index++;
+        continue;
+      }
+      var end = index + 1;
+      while (end < _visibleArticles.length &&
+          _isFolded(_visibleArticles[end])) {
+        end++;
+      }
+      if (end - index == 1) {
+        rows.add(_ArticleRow(item));
+      } else {
+        final group = _visibleArticles.sublist(index, end);
+        for (final entry in group) {
+          activeFoldedLinks.add(entry.link);
+        }
+        final expanded = group.any(
+          (entry) => _expandedFoldedLinks.contains(entry.link),
+        );
+        rows.add(_FoldedGroupRow(items: group, expanded: expanded));
+        if (expanded) {
+          for (final entry in group) {
+            rows.add(_ArticleRow(entry, inGroup: true));
+          }
+        }
+      }
+      index = end;
+    }
+    _expandedFoldedLinks.retainAll(activeFoldedLinks);
+    _rows = rows;
+    _rowIndexes = {for (var i = 0; i < _rows.length; i++) _rows[i].key: i};
+  }
+
+  String _anchorLink(_TimelineRow row) => switch (row) {
+    _ArticleRow(:final item) => item.link,
+    _FoldedGroupRow(:final items) => items.first.link,
+  };
+
+  int? _findRowIndex(_TimelineRow anchor) {
+    final direct = _rowIndexes[anchor.key];
+    if (direct != null) return direct;
+    final link = _anchorLink(anchor);
+    for (var i = 0; i < _rows.length; i++) {
+      final row = _rows[i];
+      if (row is _ArticleRow && row.item.link == link) return i;
+      if (row is _FoldedGroupRow &&
+          row.items.any((item) => item.link == link)) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  void _toggleGroup(_FoldedGroupRow group) {
+    setState(() {
+      if (group.expanded) {
+        for (final item in group.items) {
+          _expandedFoldedLinks.remove(item.link);
+        }
+      } else {
+        for (final item in group.items) {
+          _expandedFoldedLinks.add(item.link);
+        }
+      }
+      _rebuildRows();
+    });
   }
 
   RenderSliverList? get _sliver =>
@@ -151,9 +428,8 @@ class _FeedScreenState extends State<FeedScreen> {
     final row = sliver != null && sliver.constraints.scrollOffset > 0
         ? _firstVisibleRow(sliver)
         : null;
-    final link = row == null
-        ? null
-        : _renderedArticles[sliver!.indexOf(row)].link;
+    final anchorRow = row == null ? null : _renderedRows[sliver!.indexOf(row)];
+    final link = anchorRow == null ? null : _anchorLink(anchorRow);
     final position = row == null
         ? null
         : sliver!.childScrollOffset(row)! - sliver.constraints.scrollOffset;
@@ -163,7 +439,7 @@ class _FeedScreenState extends State<FeedScreen> {
       } else if (stageNewer) {
         // A large prepend can move the current row outside the sliver's layout
         // range. Queue new rows above it until the reader returns to the top.
-        final known = _renderedArticles.map((item) => item.link).toSet();
+        final known = _visibleArticles.map((item) => item.link).toSet();
         final preceding = articles.takeWhile((item) => item.link != link);
         if (articles.any((item) => item.link == link)) {
           _newerLinks.addAll(
@@ -179,15 +455,16 @@ class _FeedScreenState extends State<FeedScreen> {
       }
       _setArticles(articles);
     });
-    final index = _visibleIndexes[link];
-    if (index == null || position == null) return;
+    final index = anchorRow == null ? null : _findRowIndex(anchorRow);
+    final anchoredKey = index == null ? null : _rows[index].key;
+    if (index == null || position == null || anchoredKey == null) return;
 
     // Late sources and compacted rows can change the height above the reader.
-    // Keep the same visible article in place when it still has a laid-out row.
+    // Keep the same visible row in place when it still has a laid-out row.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _scrolling || !_scrollController.hasClients) return;
       final currentSliver = _sliver;
-      if (currentSliver == null || _visibleIndexes[link] != index) return;
+      if (currentSliver == null || _rowIndexes[anchoredKey] != index) return;
       for (
         var child = currentSliver.firstChild;
         child != null;
@@ -250,11 +527,20 @@ class _FeedScreenState extends State<FeedScreen> {
     final previous = _firstVisibleIndex;
     _firstVisibleIndex = first;
     if (!forward || previous == null || first == null) return;
-    for (var index = previous; index < first; index++) {
-      final link = _renderedArticles[index].link;
-      if (!_feedService.isArticleRead(link) &&
-          !_feedService.isArticleSkipped(link)) {
-        _passed.add(link);
+    for (
+      var index = previous;
+      index < first && index < _renderedRows.length;
+      index++
+    ) {
+      final row = _renderedRows[index];
+      if (row is _ArticleRow) {
+        final link = row.item.link;
+        if (!_isItemRead(row.item) &&
+            !SavedArticle.isSavedItem(row.item) &&
+            !_savedByUrl.containsKey(link) &&
+            !_feedService.isArticleSkipped(link)) {
+          _passed.add(link);
+        }
       }
     }
   }
@@ -330,17 +616,53 @@ class _FeedScreenState extends State<FeedScreen> {
         fullscreenDialog: true,
       ),
     );
-    if (!_feedService.isArticleRead(item.link)) {
+    if (!_isItemRead(item)) {
       await _actOnArticle(item, _ArticleAction.toggleRead);
     }
     await reading;
   }
 
   Future<void> _setRead(FeedItem item, bool read) async {
+    final saved = _savedByUrl[item.link];
+    if (saved != null) {
+      final previous = _savedArticles;
+      final updated = _savedArticles
+          .map(
+            (entry) =>
+                entry.url == item.link ? entry.copyWith(read: read) : entry,
+          )
+          .toList();
+      _applySavedArticles(updated);
+      if (read) {
+        await _feedService.markArticleAsRead(item.link);
+      } else {
+        _passed.remove(item.link);
+        _expandedFoldedLinks.remove(item.link);
+        await _feedService.markArticleAsUnread(item.link);
+      }
+      final uid = _currentUserId;
+      if (uid != null) {
+        await _cacheSavedArticles(uid, updated);
+        if (_firestoreService != null) {
+          try {
+            await _firestoreService.setSavedArticleRead(uid, item.link, read);
+          } catch (_) {
+            if (mounted) {
+              _applySavedArticles(previous);
+              await _cacheSavedArticles(uid, previous);
+              _notify('Couldn’t update the saved article.');
+            }
+          }
+        }
+      }
+      return;
+    }
+
     if (read) {
       await _feedService.markArticleAsRead(item.link);
     } else {
       _passed.remove(item.link);
+      _expandedFoldedLinks.remove(item.link);
       await _feedService.markArticleAsUnread(item.link);
     }
     if (mounted) _updateTimeline(_articles);
@@ -350,9 +672,32 @@ class _FeedScreenState extends State<FeedScreen> {
     try {
       switch (action) {
         case _ArticleAction.toggleRead:
-          await _setRead(item, !_feedService.isArticleRead(item.link));
+          await _setRead(item, !_isItemRead(item));
         case _ArticleAction.expand:
           await _setRead(item, false);
+        case _ArticleAction.remove:
+          final previous = _savedArticles;
+          final updated = _savedArticles
+              .where((entry) => entry.url != item.link)
+              .toList();
+          _applySavedArticles(updated);
+          final uid = _currentUserId;
+          if (uid != null) {
+            await _cacheSavedArticles(uid, updated);
+            if (_firestoreService != null) {
+              try {
+                await _firestoreService.removeSavedArticle(uid, item.link);
+              } catch (_) {
+                if (mounted) {
+                  _applySavedArticles(previous);
+                  await _cacheSavedArticles(uid, previous);
+                  _notify('Couldn’t remove the saved article.');
+                }
+                return;
+              }
+            }
+          }
+          if (mounted) _notify('Removed saved article');
         case _ArticleAction.hide:
           final confirmed = await showDialog<bool>(
             context: context,
@@ -437,13 +782,13 @@ class _FeedScreenState extends State<FeedScreen> {
           ),
         ],
       ),
-      body: _loading && _visibleArticles.isEmpty
+      body: _loading && _unreadSavedArticles.isEmpty && _visibleArticles.isEmpty
           ? const Center(child: CircularProgressIndicator())
           : Stack(
               children: [
                 RefreshIndicator(
                   onRefresh: () => _load(refresh: true),
-                  child: _visibleArticles.isEmpty
+                  child: _unreadSavedArticles.isEmpty && _visibleArticles.isEmpty
                       ? _emptyList()
                       : _articleList(),
                 ),
@@ -488,38 +833,49 @@ class _FeedScreenState extends State<FeedScreen> {
   }
 
   Widget _articleList() {
-    final articles = _renderedArticles = _visibleArticles;
-    final indexes = _visibleIndexes;
+    final rows = _renderedRows = _rows;
+    final indexes = _rowIndexes;
+    final hasSaved = _unreadSavedArticles.isNotEmpty;
+    final hasFeed = rows.isNotEmpty;
     return NotificationListener<ScrollNotification>(
       onNotification: _trackScroll,
       child: CustomScrollView(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
+          if (hasSaved)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              sliver: SliverToBoxAdapter(child: _savedArticlesHolder()),
+            ),
+          if (hasSaved && hasFeed)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+              sliver: SliverToBoxAdapter(
+                child: Text(
+                  'Feed',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+            ),
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
             sliver: SliverList(
               key: _sliverKey,
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  final item = articles[index];
-                  final read = _feedService.isArticleRead(item.link);
-                  return Dismissible(
-                    key: ValueKey(item.link),
-                    confirmDismiss: (_) async {
-                      await _actOnArticle(item, _ArticleAction.toggleRead);
-                      return false;
-                    },
-                    background: ColoredBox(
-                      color: Theme.of(context).colorScheme.surfaceContainerHigh,
-                      child: Center(
-                        child: Text(read ? 'Mark as unread' : 'Mark as read'),
-                      ),
-                    ),
-                    child: _articleCard(item, read),
-                  );
+                  final row = rows[index];
+                  return switch (row) {
+                    _FoldedGroupRow() => _foldedGroupCard(row),
+                    _ArticleRow() => _dismissibleArticle(row),
+                  };
                 },
-                childCount: articles.length,
+                childCount: rows.length,
                 findChildIndexCallback: (key) =>
                     indexes[(key as ValueKey<String>).value],
               ),
@@ -530,11 +886,147 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
+  Widget _savedArticlesHolder() {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: colors.outlineVariant.withValues(alpha: 0.6),
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(10, 12, 10, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+            child: Row(
+              children: [
+                Icon(Icons.bookmark_rounded, size: 18, color: colors.primary),
+                const SizedBox(width: 6),
+                Text(
+                  'Saved to read',
+                  style: TextStyle(
+                    color: colors.onSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colors.primaryContainer,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '${_unreadSavedArticles.length}',
+                    style: TextStyle(
+                      color: colors.onPrimaryContainer,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          for (final saved in _unreadSavedArticles)
+            _dismissibleSavedArticle(saved),
+        ],
+      ),
+    );
+  }
+
+  Widget _dismissibleSavedArticle(SavedArticle saved) {
+    final item = saved.toFeedItem();
+    return Dismissible(
+      key: ValueKey('saved:${saved.url}'),
+      confirmDismiss: (_) async {
+        await _actOnArticle(item, _ArticleAction.toggleRead);
+        return false;
+      },
+      background: ColoredBox(
+        color: Theme.of(context).colorScheme.surfaceContainerHigh,
+        child: const Center(child: Text('Mark as read')),
+      ),
+      child: _articleCard(item, false),
+    );
+  }
+
+  Widget _dismissibleArticle(_ArticleRow row) {
+    final item = row.item;
+    final read = _isItemRead(item);
+    return Padding(
+      key: ValueKey(row.key),
+      padding: row.inGroup ? const EdgeInsets.only(left: 12) : EdgeInsets.zero,
+      child: Dismissible(
+        key: ValueKey('dismiss:${item.link}'),
+        confirmDismiss: (_) async {
+          await _actOnArticle(item, _ArticleAction.toggleRead);
+          return false;
+        },
+        background: ColoredBox(
+          color: Theme.of(context).colorScheme.surfaceContainerHigh,
+          child: Center(child: Text(read ? 'Mark as unread' : 'Mark as read')),
+        ),
+        child: _articleCard(item, read),
+      ),
+    );
+  }
+
+  Widget _foldedGroupCard(_FoldedGroupRow group) {
+    final colors = Theme.of(context).colorScheme;
+    final allRead = group.items.every(_isItemRead);
+    final label = allRead
+        ? '${group.items.length} read articles'
+        : '${group.items.length} folded articles';
+    return Card(
+      key: ValueKey(group.key),
+      margin: const EdgeInsets.only(bottom: 8),
+      color: colors.surfaceContainer,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _toggleGroup(group),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    color: colors.onSurfaceVariant,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Icon(
+                group.expanded ? Icons.expand_less : Icons.expand_more,
+                size: 20,
+                color: colors.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _articleCard(FeedItem item, bool read) {
+    final isSaved =
+        SavedArticle.isSavedItem(item) || _savedByUrl.containsKey(item.link);
+    final compact = !isSaved && _feedService.isArticleSkipped(item.link);
     return FeedArticleCard(
       item: item,
       read: read,
-      compact: _feedService.isArticleSkipped(item.link),
+      compact: compact,
       onOpen: () => _openArticle(item),
       actions: PopupMenuButton<_ArticleAction>(
         tooltip: 'Article options',
@@ -545,15 +1037,21 @@ class _FeedScreenState extends State<FeedScreen> {
             value: _ArticleAction.toggleRead,
             child: Text(read ? 'Mark as unread' : 'Mark as read'),
           ),
-          if (!read && _feedService.isArticleSkipped(item.link))
+          if (!read && compact)
             const PopupMenuItem(
               value: _ArticleAction.expand,
               child: Text('Expand article'),
             ),
-          const PopupMenuItem(
-            value: _ArticleAction.hide,
-            child: Text('Hide source'),
-          ),
+          if (isSaved)
+            const PopupMenuItem(
+              value: _ArticleAction.remove,
+              child: Text('Remove'),
+            )
+          else
+            const PopupMenuItem(
+              value: _ArticleAction.hide,
+              child: Text('Hide source'),
+            ),
         ],
       ),
     );

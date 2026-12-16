@@ -2,6 +2,8 @@ import 'dart:developer' as developer;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:notube_shared/alternative.pb.dart';
 
+import '../models/saved_article.dart';
+
 class FirestoreService {
   FirebaseFirestore get _db => FirebaseFirestore.instance;
 
@@ -117,5 +119,74 @@ class FirestoreService {
       'category': a.category,
       'bypassPaywall': a.bypassPaywall,
     };
+  }
+
+  static List<SavedArticle> parseSavedArticles(dynamic raw) {
+    if (raw is! List) return const [];
+    final seen = <String>{};
+    final items = <SavedArticle>[];
+    for (final entry in raw) {
+      final parsed = SavedArticle.tryFromMap(entry);
+      if (parsed != null && seen.add(parsed.url)) {
+        items.add(parsed);
+      }
+    }
+    items.sort((a, b) {
+      final byDate = b.savedAt.compareTo(a.savedAt);
+      return byDate != 0 ? byDate : a.url.compareTo(b.url);
+    });
+    return items;
+  }
+
+  Stream<List<SavedArticle>> watchSavedArticles(String userId) {
+    return _db
+        .collection('users')
+        .doc(userId)
+        .snapshots()
+        .map((doc) => parseSavedArticles(doc.data()?['savedArticles']));
+  }
+
+  Future<List<SavedArticle>> getSavedArticles(String userId) async {
+    final doc = await _db.collection('users').doc(userId).get();
+    return parseSavedArticles(doc.data()?['savedArticles']);
+  }
+
+  Future<void> setSavedArticleRead(
+    String userId,
+    String url,
+    bool read,
+  ) async {
+    final doc = _db.collection('users').doc(userId);
+    await _db.runTransaction((transaction) async {
+      final snapshot = await transaction.get(doc);
+      final current = parseSavedArticles(snapshot.data()?['savedArticles']);
+      var changed = false;
+      final updated = current.map((item) {
+        if (item.url == url) {
+          if (item.read != read) changed = true;
+          return item.copyWith(read: read);
+        }
+        return item;
+      }).toList();
+      if (!changed) return;
+      transaction.set(doc, {
+        'savedArticles': updated.map((item) => item.toMap()).toList(),
+        'lastUpdated': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    });
+  }
+
+  Future<void> removeSavedArticle(String userId, String url) async {
+    final doc = _db.collection('users').doc(userId);
+    await _db.runTransaction((transaction) async {
+      final snapshot = await transaction.get(doc);
+      final current = parseSavedArticles(snapshot.data()?['savedArticles']);
+      final updated = current.where((item) => item.url != url).toList();
+      if (updated.length == current.length) return;
+      transaction.set(doc, {
+        'savedArticles': updated.map((item) => item.toMap()).toList(),
+        'lastUpdated': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    });
   }
 }
