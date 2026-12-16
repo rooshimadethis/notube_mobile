@@ -11,6 +11,7 @@ import 'package:notube_mobile/screens/feed_screen.dart';
 import 'package:notube_mobile/services/auth_service.dart';
 import 'package:notube_mobile/services/feed_service.dart';
 import 'package:notube_mobile/services/firestore_service.dart';
+import 'package:notube_mobile/services/reading_history.dart';
 import 'package:notube_mobile/widgets/feed_article_card.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -128,6 +129,62 @@ SavedArticle _saved(
 }
 
 void main() {
+  testWidgets('continue reading shows up to three articles without feed data', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final history = ReadingHistory();
+    for (var i = 1; i <= 4; i++) {
+      await history.open('https://example.com/read-$i', 'Recent $i');
+    }
+    await history.pendingWrites;
+    final service = _FeedService();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FeedScreen(
+          sourceRevision: 0,
+          onSourcesChanged: () {},
+          feedService: service,
+          readingHistory: ReadingHistory(),
+        ),
+      ),
+    );
+    unawaited(service.batches.close());
+    await tester.pumpAndSettle();
+
+    expect(find.text('Continue reading'), findsOneWidget);
+    expect(find.text('Recent 1'), findsNothing);
+    expect(find.text('Recent 2'), findsOneWidget);
+    expect(find.text('Recent 3'), findsOneWidget);
+    expect(find.text('Recent 4'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Recent 4')).dy,
+      lessThan(tester.getTopLeft(find.text('Recent 3')).dy),
+    );
+  });
+
+  test('recent reads persist checkpoints without changing recency', () async {
+    SharedPreferences.setMockInitialValues({});
+    final history = ReadingHistory();
+    const first = 'https://example.com/first';
+    const second = 'https://example.com/second';
+    const renderedPage = 'https://example.com/first/redirected';
+
+    await history.open(first, 'First');
+    await history.open(second, 'Second');
+    history.recordPosition(first, renderedPage, 1900);
+    await history.pendingWrites;
+
+    final reloaded = ReadingHistory();
+    await reloaded.load();
+    expect(reloaded.entries.value.map((item) => item.url), [second, first]);
+    final resumed = await reloaded.open(first, 'First');
+    expect(resumed.offset, 1900);
+    expect(resumed.page, renderedPage);
+    expect(reloaded.entries.value.map((item) => item.url), [first, second]);
+    await reloaded.pendingWrites;
+  });
+
   testWidgets('all articles grow as sources respond and passed rows compact', (
     tester,
   ) async {

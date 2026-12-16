@@ -1,12 +1,24 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
+
+import '../services/reading_history.dart';
 
 class WebViewScreen extends StatefulWidget {
   final String url;
   final String title;
 
-  const WebViewScreen({super.key, required this.url, required this.title});
+  final ReadingHistory? readingHistory;
+
+  const WebViewScreen({
+    super.key,
+    required this.url,
+    required this.title,
+    this.readingHistory,
+  });
 
   @override
   State<WebViewScreen> createState() => _WebViewScreenState();
@@ -17,6 +29,14 @@ class _WebViewScreenState extends State<WebViewScreen> {
   late final TextEditingController _urlController;
   bool _isLoading = true;
   bool _bypassArchiveCheck = false;
+  RecentRead? _resume;
+  String? _loadingPage;
+  String? _articlePage;
+  bool _pageFailed = false;
+  bool _canRecord = false;
+  int? _pendingOffset;
+  Timer? _checkpoint;
+  AppLifecycleListener? _lifecycle;
 
   @override
   void initState() {
@@ -31,31 +51,129 @@ class _WebViewScreenState extends State<WebViewScreen> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (String url) {
-            if (mounted) {
-              setState(() {
-                _isLoading = true;
-                _urlController.text = url;
-              });
-            }
+            if (!mounted) return;
+            _stopRecording();
+            _loadingPage = url;
+            _pageFailed = false;
+            setState(() {
+              _isLoading = true;
+              _urlController.text = url;
+            });
           },
-          onPageFinished: (String url) {
-            if (mounted) {
-              setState(() => _isLoading = false);
-            }
+          onPageFinished: _finishPage,
+          onUrlChange: (change) {
+            if (!mounted) return;
+            final readingPage = _articlePage ?? _loadingPage;
+            if (change.url != readingPage) _stopRecording();
           },
           onWebResourceError: (WebResourceError error) {
+            if (mounted && error.isForMainFrame == true) {
+              _pageFailed = true;
+              _stopRecording();
+            }
             debugPrint('Web resource error: ${error.description}');
           },
           onNavigationRequest: (NavigationRequest request) {
             return _handleNavigation(request.url, initialHost);
           },
         ),
-      )
-      ..loadRequest(initialUri);
+      );
+    if (widget.readingHistory != null) {
+      _lifecycle = AppLifecycleListener(onHide: _flushPosition);
+    }
+    unawaited(_loadInitialPage(initialUri));
+  }
+
+  Future<void> _loadInitialPage(Uri uri) async {
+    final history = widget.readingHistory;
+    if (history != null) {
+      _resume = await history.open(widget.url, widget.title);
+      if (!mounted) return;
+      try {
+        await _controller.setOnScrollPositionChange(_trackPosition);
+      } on UnimplementedError {
+        // Some WebView platforms can open articles without sending scroll events.
+      }
+    }
+    if (mounted) await _controller.loadRequest(uri);
+  }
+
+  Future<void> _finishPage(String url) async {
+    if (!mounted) return;
+    if (widget.readingHistory == null) {
+      setState(() => _isLoading = false);
+      return;
+    }
+    final startedPage = _loadingPage;
+    if (startedPage != null && url != startedPage) {
+      // Redirects can finish at a URL different from the start callback.
+      // Verify the current page before accepting that callback for restoration.
+      final current = await _controller.currentUrl();
+      if (!mounted || _loadingPage != startedPage || current != url) return;
+      _pendingOffset = null;
+      _loadingPage = url;
+    }
+    final resume = _resume;
+    if (resume != null && !_pageFailed) {
+      // Use the rendered URL after redirects. A position from a different
+      // page or archive version could land the reader in unrelated content.
+      _articlePage = url;
+      _resume = null;
+      if (_pendingOffset != null) {
+        _flushPosition();
+      } else if (resume.page == url && resume.offset > 0) {
+        try {
+          await _controller.scrollTo(0, resume.offset);
+        } catch (_) {
+          // Keep the article available when the WebView cannot restore it.
+        }
+      }
+    }
+    if (!mounted || (_loadingPage != null && url != _loadingPage)) return;
+    _canRecord = url == _articlePage && !_pageFailed;
+    setState(() => _isLoading = false);
+  }
+
+  void _trackPosition(ScrollPositionChange change) {
+    if (!change.y.isFinite) return;
+    final offset = math.max(0, change.y.round());
+    if (_canRecord) {
+      _pendingOffset = offset;
+      _checkpoint ??= Timer(const Duration(seconds: 1), _flushPosition);
+    } else if (_resume != null && _loadingPage != null && !_pageFailed) {
+      // The article can already scroll while images or ads are still loading.
+      // Hold that position until the finish callback confirms the page.
+      if (offset > 0 || _pendingOffset != null) _pendingOffset = offset;
+    }
+  }
+
+  void _stopRecording() {
+    _canRecord = false;
+    _flushPosition();
+  }
+
+  void _flushPosition({bool duringDisposal = false}) {
+    _checkpoint?.cancel();
+    _checkpoint = null;
+    final offset = _pendingOffset;
+    final page = _articlePage;
+    _pendingOffset = null;
+    final history = widget.readingHistory;
+    if (offset == null || page == null || history == null) return;
+    final url = widget.url;
+    if (duringDisposal) {
+      // History listeners can rebuild only after the route's tree is unlocked.
+      scheduleMicrotask(() => history.recordPosition(url, page, offset));
+    } else {
+      history.recordPosition(url, page, offset);
+    }
   }
 
   @override
   void dispose() {
+    _canRecord = false;
+    _lifecycle?.dispose();
+    _flushPosition(duringDisposal: true);
     _urlController.dispose();
     super.dispose();
   }
@@ -211,6 +329,9 @@ class _WebViewScreenState extends State<WebViewScreen> {
                       'https://www.google.com/search?q=${Uri.encodeComponent(url)}';
                 }
               }
+              // An address entered by hand is separate from this reading session.
+              _resume = null;
+              _stopRecording();
               _controller.loadRequest(Uri.parse(url));
             },
           ),

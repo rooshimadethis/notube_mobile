@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/feed_item.dart';
 import '../models/feed_source.dart';
 import '../services/feed_service.dart';
+import '../services/reading_history.dart';
 import '../widgets/feed_article_card.dart';
 import 'webview_screen.dart';
 
@@ -272,7 +273,11 @@ class _SourcePreviewState extends State<_SourcePreview> {
   void _open(FeedItem item) {
     Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => WebViewScreen(url: item.link, title: item.title),
+        builder: (_) => WebViewScreen(
+          url: item.link,
+          title: item.title,
+          readingHistory: ReadingHistory.instance,
+        ),
         fullscreenDialog: true,
       ),
     );

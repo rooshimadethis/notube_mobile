@@ -12,6 +12,7 @@ import '../models/saved_article.dart';
 import '../services/auth_service.dart';
 import '../services/feed_service.dart';
 import '../services/firestore_service.dart';
+import '../services/reading_history.dart';
 import '../widgets/feed_article_card.dart';
 import 'feed_source_screen.dart';
 import 'settings_screen.dart';
@@ -25,6 +26,7 @@ class FeedScreen extends StatefulWidget {
     this.feedService,
     this.authService,
     this.firestoreService,
+    this.readingHistory,
   });
 
   final int sourceRevision;
@@ -32,6 +34,7 @@ class FeedScreen extends StatefulWidget {
   final FeedService? feedService;
   final AuthService? authService;
   final FirestoreService? firestoreService;
+  final ReadingHistory? readingHistory;
 
   @override
   State<FeedScreen> createState() => _FeedScreenState();
@@ -69,6 +72,7 @@ class _FeedScreenState extends State<FeedScreen> {
   late final _feedService = widget.feedService ?? FeedService();
   late final AuthService? _authService;
   late final FirestoreService? _firestoreService;
+  late final _readingHistory = widget.readingHistory ?? ReadingHistory.instance;
   final _scrollController = ScrollController();
   final _sliverKey = GlobalKey();
   final _passed = <String>{};
@@ -115,6 +119,7 @@ class _FeedScreenState extends State<FeedScreen> {
       _authSubscription = _authService.user.listen(_onAuthChanged);
     }
     _load();
+    unawaited(_readingHistory.load());
   }
 
   @override
@@ -609,13 +614,20 @@ class _FeedScreenState extends State<FeedScreen> {
     if (changed && mounted) widget.onSourcesChanged();
   }
 
+  Future<void> _openArticleView(String url, String title) =>
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => WebViewScreen(
+            url: url,
+            title: title,
+            readingHistory: _readingHistory,
+          ),
+          fullscreenDialog: true,
+        ),
+      );
+
   Future<void> _openArticle(FeedItem item) async {
-    final reading = Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => WebViewScreen(url: item.link, title: item.title),
-        fullscreenDialog: true,
-      ),
-    );
+    final reading = _openArticleView(item.link, item.title);
     if (!_isItemRead(item)) {
       await _actOnArticle(item, _ArticleAction.toggleRead);
     }
@@ -782,25 +794,33 @@ class _FeedScreenState extends State<FeedScreen> {
           ),
         ],
       ),
-      body: _loading && _unreadSavedArticles.isEmpty && _visibleArticles.isEmpty
-          ? const Center(child: CircularProgressIndicator())
-          : Stack(
-              children: [
-                RefreshIndicator(
-                  onRefresh: () => _load(refresh: true),
-                  child: _unreadSavedArticles.isEmpty && _visibleArticles.isEmpty
-                      ? _emptyList()
-                      : _articleList(),
+      body: ValueListenableBuilder(
+        valueListenable: _readingHistory.entries,
+        builder: (context, recent, _) {
+          final empty =
+              recent.isEmpty &&
+              _unreadSavedArticles.isEmpty &&
+              _visibleArticles.isEmpty;
+          if (_loading && empty) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return Stack(
+            children: [
+              RefreshIndicator(
+                onRefresh: () => _load(refresh: true),
+                child: empty ? _emptyList() : _articleList(recent),
+              ),
+              if (_loading)
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: LinearProgressIndicator(),
                 ),
-                if (_loading)
-                  const Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: LinearProgressIndicator(),
-                  ),
-              ],
-            ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -832,7 +852,7 @@ class _FeedScreenState extends State<FeedScreen> {
     );
   }
 
-  Widget _articleList() {
+  Widget _articleList(List<RecentRead> recent) {
     final rows = _renderedRows = _rows;
     final indexes = _rowIndexes;
     final hasSaved = _unreadSavedArticles.isNotEmpty;
@@ -843,12 +863,17 @@ class _FeedScreenState extends State<FeedScreen> {
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
+          if (recent.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+              sliver: SliverToBoxAdapter(child: _continueReading(recent)),
+            ),
           if (hasSaved)
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
               sliver: SliverToBoxAdapter(child: _savedArticlesHolder()),
             ),
-          if (hasSaved && hasFeed)
+          if ((hasSaved || recent.isNotEmpty) && hasFeed)
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
               sliver: SliverToBoxAdapter(
@@ -881,6 +906,35 @@ class _FeedScreenState extends State<FeedScreen> {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _continueReading(List<RecentRead> recent) {
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text(
+              'Continue reading',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+          ),
+          for (final item in recent)
+            ListTile(
+              dense: true,
+              title: Text(
+                item.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => _openArticleView(item.url, item.title),
+            ),
         ],
       ),
     );
