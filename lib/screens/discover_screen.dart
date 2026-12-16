@@ -230,18 +230,14 @@ class _SourcePreviewState extends State<_SourcePreview> {
     _articles = _loadArticles();
   }
 
-  Future<List<FeedItem>> _loadArticles({bool refresh = false}) async {
-    final articles = await _service.fetchFeeds(
-      [widget.source],
-      forceRefresh: refresh,
-      persist: false,
-    );
+  Future<List<FeedItem>> _loadArticles() async {
+    final articles = await _service.fetchFeeds([widget.source]);
     final seen = <String>{};
     return articles.where((article) => seen.add(article.link)).toList();
   }
 
   Future<void> _refresh() async {
-    setState(() => _articles = _loadArticles(refresh: true));
+    setState(() => _articles = _loadArticles());
     // FutureBuilder presents errors in the preview.
     try {
       await _articles;

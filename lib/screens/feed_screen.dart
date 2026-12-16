@@ -238,7 +238,6 @@ class _FeedScreenState extends State<FeedScreen> {
       );
       await for (final articles in _feedService.fetchFeedsStream(
         followed.toList(),
-        forceRefresh: refresh,
         applyMoodFilter: false,
       )) {
         // An older refresh may still finish after the user changes sources.

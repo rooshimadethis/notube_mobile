@@ -8,6 +8,7 @@ import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:convert';
 import 'dart:async';
+import 'dart:collection';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/feed_item.dart';
@@ -19,12 +20,14 @@ import 'small_web_discovery.dart';
 class FeedService {
   static final FeedService _instance = FeedService._internal();
   factory FeedService() => _instance;
-  FeedService._internal() : _client = http.Client();
+  FeedService._internal() : _client = http.Client(), _now = DateTime.now;
 
   @visibleForTesting
-  FeedService.withClient(this._client);
+  FeedService.withClient(this._client, {DateTime Function() now = DateTime.now})
+    : _now = now;
 
   final http.Client _client;
+  final DateTime Function() _now;
   late final _smallWeb = SmallWebDiscovery(_client);
   static const String _feedPreferencesKey = 'feed_preferences';
   static const String _customSourcesKey = 'custom_feed_sources';
@@ -38,6 +41,10 @@ class FeedService {
   static const _skippedArticlesKey = 'skipped_articles';
   static const _hideNegativeKey = 'hide_negative_articles';
   static const _diskCacheKey = 'article_feed_cache_v1';
+  static const _lastAttemptsKey = 'article_feed_attempts_v1';
+  static const _feedCooldown = Duration(hours: 1);
+  static const _refreshSpacing = Duration(milliseconds: 250);
+  static const _maxActiveRefreshes = 2;
   // A single publisher cannot take the entire offline budget.
   static const _diskCacheBudget = 2 * 1024 * 1024;
   static const _diskSourceBudget =
@@ -52,16 +59,18 @@ class FeedService {
 
   // Cache for feed items: URL -> Cache Entry
   final Map<String, FeedCacheEntry> _cache = {};
-  final Map<String, Future<void>> _pendingFetches = {};
+  final Map<String, int> _lastAttempts = {};
+  final Map<String, Future<bool>> _pendingFetches = {};
+  final Queue<Future<void> Function()> _refreshQueue = Queue();
+  final Stopwatch _sinceRefreshStart = Stopwatch();
+  Timer? _nextRefresh;
+  int _activeRefreshes = 0;
+  bool _preparingRefresh = false;
 
   final Set<String> _readArticleUrls = {};
   final Set<String> _skippedArticleUrls = {};
   Future<void>? _historyLoad;
   bool _hideNegative = true;
-
-  // Smart TTL: Check for updates after 1 hour.
-  // Since we use Conditional GETs (ETag), checks are cheap!
-  static const Duration _cacheTtl = Duration(hours: 1);
 
   Future<void> loadReadArticles() => _historyLoad ??= _loadArticlePreferences();
 
@@ -136,8 +145,41 @@ class FeedService {
           // One invalid entry must not discard other publishers' cached articles.
         }
       }
+      final rawAttempts = prefs.getString(_lastAttemptsKey);
+      if (rawAttempts != null) {
+        final attempts = jsonDecode(rawAttempts) as Map<String, dynamic>;
+        final now = _now().millisecondsSinceEpoch;
+        for (final attempt in attempts.entries) {
+          final timestamp = attempt.value;
+          if (timestamp is int && _isCoolingDown(timestamp, now)) {
+            _lastAttempts[attempt.key] = timestamp;
+          }
+        }
+      }
     } catch (error) {
-      developer.log('Couldn’t restore the article cache: $error');
+      developer.log(
+        'Couldn’t restore the article cache or refresh times: $error',
+      );
+    }
+  }
+
+  bool _isCoolingDown(int? timestamp, int now) {
+    if (timestamp == null) return false;
+    final age = now - timestamp;
+    return age >= 0 && age < _feedCooldown.inMilliseconds;
+  }
+
+  Future<void> _recordAttempt(String url, DateTime checkedAt) async {
+    final now = checkedAt.millisecondsSinceEpoch;
+    _lastAttempts.removeWhere((_, time) => !_isCoolingDown(time, now));
+    _lastAttempts[url] = now;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setString(_lastAttemptsKey, jsonEncode(_lastAttempts))) {
+        throw StateError('Feed refresh time write failed.');
+      }
+    } catch (error) {
+      developer.log('Couldn’t save feed refresh times: $error');
     }
   }
 
@@ -163,8 +205,8 @@ class FeedService {
           entry.toJson(url, newest.sublist(0, count), complete: false),
         );
       }
-      // A truncated snapshot still renders offline, but a new process must
-      // fetch the full feed before trusting its TTL or conditional validators.
+      // A truncated snapshot renders during the cooldown. The next check
+      // needs a full response because a 304 would leave articles missing.
       _diskRecords.remove(url);
       if (record.length <= _diskSourceBudget &&
           (count > 0 || entry.items.isEmpty)) {
@@ -368,27 +410,16 @@ class FeedService {
 
   Stream<List<FeedItem>> fetchFeedsStream(
     List<FeedSource> sources, {
-    bool forceRefresh = false,
     bool applyMoodFilter = true,
-    bool persist = true,
   }) {
     final controller = StreamController<List<FeedItem>>();
-    // Start fetching without awaiting, so we return the stream immediately
-    _startStreamFetching(
-      sources,
-      forceRefresh,
-      applyMoodFilter,
-      persist,
-      controller,
-    );
+    unawaited(_startStreamFetching(sources, applyMoodFilter, controller));
     return controller.stream;
   }
 
   Future<void> _startStreamFetching(
     List<FeedSource> sources,
-    bool forceRefresh,
     bool applyMoodFilter,
-    bool persist,
     StreamController<List<FeedItem>> controller,
   ) async {
     try {
@@ -410,19 +441,21 @@ class FeedService {
       final results = await Future.wait(
         sources.map((source) async {
           final cached = _cache[source.url];
-          if (!forceRefresh &&
-              cached != null &&
-              cached.complete &&
-              DateTime.now().difference(cached.timestamp) < _cacheTtl) {
-            if (persist && !_diskRecords.containsKey(source.url)) {
-              await _saveCacheEntry(source.url, cached);
-            }
-            return true;
-          }
           try {
-            await _refreshSource(source);
-            if (!controller.isClosed) controller.add(cachedItems());
-            if (persist) await _saveCacheEntry(source.url, _cache[source.url]!);
+            final pending = _pendingFetches[source.url];
+            final now = _now().millisecondsSinceEpoch;
+            // Check in-flight work first so a manual refresh can join it and
+            // receive its articles even after the attempt starts the cooldown.
+            if (pending == null &&
+                (_isCoolingDown(_lastAttempts[source.url], now) ||
+                    _isCoolingDown(
+                      cached?.timestamp.millisecondsSinceEpoch,
+                      now,
+                    ))) {
+              return cached != null;
+            }
+            final changed = await (pending ?? _refreshSource(source));
+            if (changed && !controller.isClosed) controller.add(cachedItems());
             return true;
           } catch (error) {
             developer.log('Error refreshing ${source.title}: $error');
@@ -441,12 +474,63 @@ class FeedService {
     }
   }
 
-  Future<void> _refreshSource(FeedSource source) {
-    // An overlapping check must not replace newer items using old validators.
-    return _pendingFetches.putIfAbsent(
-      source.url,
-      () => _fetchAndUpdateCache(source).whenComplete(() {
-        _pendingFetches.remove(source.url);
+  Future<bool> _refreshSource(FeedSource source) {
+    final result = Completer<bool>();
+    // Reserve the URL while queued so overlapping streams share a single pull.
+    _pendingFetches[source.url] = result.future.whenComplete(() {
+      _pendingFetches.remove(source.url);
+    });
+    _refreshQueue.add(() async {
+      final checkedAt = _now();
+      // Save the attempt before dispatch. The cooldown must survive the app
+      // closing while the publisher is still responding.
+      await _recordAttempt(source.url, checkedAt);
+      _sinceRefreshStart
+        ..reset()
+        ..start();
+      _preparingRefresh = false;
+      _startNextRefresh();
+      try {
+        final changed = await _fetchAndUpdateCache(source, checkedAt);
+        // Keep a bounded snapshot for previews too, so a relaunch can show
+        // their articles while the persisted cooldown is still in effect.
+        await _saveCacheEntry(source.url, _cache[source.url]!);
+        result.complete(changed);
+      } catch (error, stack) {
+        result.completeError(error, stack);
+      }
+    });
+    _startNextRefresh();
+    return _pendingFetches[source.url]!;
+  }
+
+  void _startNextRefresh() {
+    if (_preparingRefresh ||
+        _nextRefresh != null ||
+        _activeRefreshes >= _maxActiveRefreshes ||
+        _refreshQueue.isEmpty) {
+      return;
+    }
+
+    // Space the starts across all streams, while a second slot prevents one
+    // slow response from stalling every publisher behind it.
+    if (_sinceRefreshStart.isRunning) {
+      final remaining = _refreshSpacing - _sinceRefreshStart.elapsed;
+      if (remaining > Duration.zero) {
+        _nextRefresh = Timer(remaining, () {
+          _nextRefresh = null;
+          _startNextRefresh();
+        });
+        return;
+      }
+    }
+
+    _preparingRefresh = true;
+    _activeRefreshes++;
+    unawaited(
+      _refreshQueue.removeFirst()().whenComplete(() {
+        _activeRefreshes--;
+        _startNextRefresh();
       }),
     );
   }
@@ -465,17 +549,13 @@ class FeedService {
     });
   }
 
-  Future<List<FeedItem>> fetchFeeds(
-    List<FeedSource> sources, {
-    bool forceRefresh = false,
-    bool persist = true,
-  }) => fetchFeedsStream(
-    sources,
-    forceRefresh: forceRefresh,
-    persist: persist,
-  ).last;
+  Future<List<FeedItem>> fetchFeeds(List<FeedSource> sources) =>
+      fetchFeedsStream(sources).last;
 
-  Future<void> _fetchAndUpdateCache(FeedSource source) async {
+  Future<bool> _fetchAndUpdateCache(
+    FeedSource source,
+    DateTime checkedAt,
+  ) async {
     final cached = _cache[source.url];
     final result = await _fetchFeed(
       source,
@@ -488,18 +568,20 @@ class FeedService {
         cached.complete) {
       _cache[source.url] = FeedCacheEntry(
         items: cached.items,
-        timestamp: DateTime.now(),
+        timestamp: checkedAt,
         etag: cached.etag,
         lastModified: cached.lastModified,
       );
+      return false;
     } else if (result.status == FetchStatus.success) {
       // A valid but empty feed must clear articles from the previous version.
       _cache[source.url] = FeedCacheEntry(
         items: result.items,
-        timestamp: DateTime.now(),
+        timestamp: checkedAt,
         etag: result.etag,
         lastModified: result.lastModified,
       );
+      return true;
     } else {
       throw StateError('No usable response for ${source.title}.');
     }
@@ -537,7 +619,7 @@ class FeedService {
         return FetchResult.notModified();
       } else if (response.statusCode == 200) {
         final items = await compute(_parseFeed, {
-          'xml': _decodeFeed(response),
+          'response': response,
           'url': source.url,
           'baseUrl': baseUrl,
           'category': source.category,
@@ -582,7 +664,7 @@ bool _isNegative(String title, String description) {
 }
 
 List<FeedItem> _parseFeed(Map<String, dynamic> args) {
-  final xmlString = args['xml'] as String;
+  final xmlString = _decodeFeed(args['response'] as http.Response);
   final feedUrl = args['url'] as String;
   final category = args['category'] as String;
   final sourceIconUrl = args['iconUrl'] as String?;

@@ -25,6 +25,7 @@ class _FeedService extends FeedService {
       );
 
   final batches = StreamController<List<FeedItem>>();
+  bool _loaded = false;
 
   @override
   Future<List<FeedSource>> loadFeedSources() async => [];
@@ -32,15 +33,14 @@ class _FeedService extends FeedService {
   @override
   Stream<List<FeedItem>> fetchFeedsStream(
     List<FeedSource> sources, {
-    bool forceRefresh = false,
     bool applyMoodFilter = true,
-    bool persist = true,
   }) async* {
-    if (forceRefresh) {
+    if (_loaded) {
       yield [];
       return;
     }
     await loadReadArticles();
+    _loaded = true;
     yield* batches.stream;
   }
 }

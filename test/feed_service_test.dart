@@ -98,26 +98,31 @@ void main() {
   test(
     'cold start shows disk articles before revalidation and retains validators',
     () async {
+      var now = DateTime.utc(2026, 12, 16);
       final initial = FeedService.withClient(
         MockClient(
           (_) async =>
               http.Response(rss(article), 200, headers: {'etag': '"v1"'}),
         ),
+        now: () => now,
       );
       expect(await initial.fetchFeeds([source]), hasLength(1));
 
+      now = now.add(const Duration(hours: 1));
+      final started = Completer<void>();
       final response = Completer<http.Response>();
       final restarted = FeedService.withClient(
         MockClient((request) async {
           expect(request.headers['if-none-match'], '"v1"');
+          started.complete();
           return response.future;
         }),
+        now: () => now,
       );
-      final batches = StreamIterator(
-        restarted.fetchFeedsStream([source], forceRefresh: true),
-      );
+      final batches = StreamIterator(restarted.fetchFeedsStream([source]));
       expect(await batches.moveNext(), isTrue);
       expect(batches.current.single.link, 'https://example.com/today');
+      await started.future;
       response.complete(http.Response('', 503));
       expect(await batches.moveNext(), isFalse);
     },
@@ -171,6 +176,7 @@ void main() {
     'refresh keeps cache on failure and clears it on a valid empty feed',
     () async {
       var attempt = 0;
+      var now = DateTime.utc(2026, 12, 16);
       final service = FeedService.withClient(
         MockClient((request) async {
           if (attempt > 0) expect(request.headers['if-none-match'], '"v1"');
@@ -183,6 +189,7 @@ void main() {
             _ => throw StateError('Unexpected network request'),
           };
         }),
+        now: () => now,
       );
 
       expect(
@@ -190,12 +197,11 @@ void main() {
         'https://example.com/today',
       );
       for (var i = 0; i < 3; i++) {
-        expect(
-          await service.fetchFeeds([source], forceRefresh: true),
-          hasLength(1),
-        );
+        now = now.add(const Duration(hours: 1));
+        expect(await service.fetchFeeds([source]), hasLength(1));
       }
-      expect(await service.fetchFeeds([source], forceRefresh: true), isEmpty);
+      now = now.add(const Duration(hours: 1));
+      expect(await service.fetchFeeds([source]), isEmpty);
       expect(await service.fetchFeeds([source]), isEmpty);
       expect(attempt, 5);
     },
@@ -213,7 +219,7 @@ void main() {
     );
     final first = service.fetchFeeds([source]);
     await started.future;
-    final second = service.fetchFeedsStream([source], forceRefresh: true);
+    final second = service.fetchFeedsStream([source]);
     final both = second.toList();
     await Future<void>.delayed(Duration.zero);
     response.complete(http.Response(rss(article), 200));
@@ -315,11 +321,13 @@ void main() {
                 '<description>${'Scientific updates. ' * 60}</description></item>',
         ].join(),
       );
+      var now = DateTime.utc(2026, 12, 16);
       final initial = FeedService.withClient(
         MockClient(
           (_) async =>
               http.Response(response, 200, headers: {'etag': '"complete"'}),
         ),
+        now: () => now,
       );
       expect(await initial.fetchFeeds([source]), hasLength(151));
 
@@ -330,7 +338,17 @@ void main() {
           checked.complete();
           return http.Response(response, 200);
         }),
+        now: () => now,
       );
+      expect(
+        (await restarted.fetchFeeds([source])).length,
+        inInclusiveRange(1, 150),
+      );
+      expect(checked.isCompleted, isFalse);
+
+      // Once due, a partial snapshot needs a full response. A 304 would keep
+      // the missing articles out of the timeline indefinitely.
+      now = now.add(const Duration(hours: 1));
       final batches = StreamIterator(restarted.fetchFeedsStream([source]));
       expect(await batches.moveNext(), isTrue);
       expect(batches.current.length, inInclusiveRange(1, 150));
@@ -340,6 +358,117 @@ void main() {
       expect(await batches.moveNext(), isFalse);
     },
   );
+
+  test('a failed check cools down across restarts for a full hour', () async {
+    final firstCheck = DateTime.utc(2026, 12, 16);
+    var now = firstCheck;
+    var requests = 0;
+    final client = MockClient((_) async {
+      requests++;
+      return requests == 1
+          ? http.Response('', 429)
+          : http.Response(rss(article), 200);
+    });
+    final initial = FeedService.withClient(client, now: () => now);
+    await expectLater(initial.fetchFeeds([source]), throwsStateError);
+
+    now = firstCheck.add(const Duration(minutes: 59, seconds: 59));
+    final restarted = FeedService.withClient(client, now: () => now);
+    await expectLater(restarted.fetchFeeds([source]), throwsStateError);
+    expect(requests, 1);
+
+    now = firstCheck.add(const Duration(hours: 1));
+    expect(await restarted.fetchFeeds([source]), hasLength(1));
+    expect(requests, 2);
+  });
+
+  test('cooldown survives closing the app during the first response', () async {
+    final requested = Completer<void>();
+    final response = Completer<http.Response>();
+    final initial = FeedService.withClient(
+      MockClient((_) {
+        requested.complete();
+        return response.future;
+      }),
+    );
+    final pending = initial.fetchFeeds([source]);
+    await requested.future;
+
+    var restartRequests = 0;
+    final restarted = FeedService.withClient(
+      MockClient((_) async {
+        restartRequests++;
+        return http.Response('', 503);
+      }),
+    );
+    await expectLater(restarted.fetchFeeds([source]), throwsStateError);
+    expect(restartRequests, 0);
+    response.complete(http.Response(rss(article), 200));
+    expect(await pending, hasLength(1));
+  });
+
+  test('separate streams share the two staggered refresh slots', () async {
+    const sources = [
+      source,
+      FeedSource(
+        title: 'Second',
+        url: 'https://second.example/feed',
+        category: 'News',
+      ),
+      FeedSource(
+        title: 'Third',
+        url: 'https://third.example/feed',
+        category: 'News',
+      ),
+    ];
+    final starts = [for (final _ in sources) Completer<Duration>()];
+    final responses = [for (final _ in sources) Completer<http.Response>()];
+    final clock = Stopwatch()..start();
+    final service = FeedService.withClient(
+      MockClient((request) {
+        final index = sources.indexWhere(
+          (entry) => entry.url == request.url.toString(),
+        );
+        starts[index].complete(clock.elapsed);
+        return responses[index].future;
+      }),
+    );
+    final timeline = service.fetchFeeds(sources.take(2).toList());
+    final firstStart = await starts[0].future;
+    final preview = service.fetchFeeds([sources.last]);
+    final secondStart = await starts[1].future;
+    // Leave both slots busy beyond the spacing interval to distinguish a
+    // concurrency limit from a queue that only delays each new request.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(starts[2].isCompleted, isFalse);
+    expect(
+      secondStart - firstStart,
+      greaterThanOrEqualTo(const Duration(milliseconds: 225)),
+    );
+
+    responses[0].complete(http.Response(rss(article), 200));
+    await starts[2].future;
+    expect(responses[1].isCompleted, isFalse);
+    responses[1].complete(http.Response(rss(article), 200));
+    responses[2].complete(http.Response(rss(article), 200));
+    expect(await timeline, hasLength(2));
+    expect(await preview, hasLength(1));
+  });
+
+  test('new defaults respect explicit publisher preferences', () async {
+    final service = FeedService.withClient(
+      MockClient((_) async => throw StateError('Catalog is bundled.')),
+    );
+    final catalog = await service.loadFeedSources();
+    final wired = catalog.singleWhere((entry) => entry.title == 'WIRED');
+    final cbs = catalog.singleWhere((entry) => entry.title == 'CBS News');
+    final npr = catalog.singleWhere((entry) => entry.title == 'NPR News');
+    expect(service.isFeedEnabled(wired, {}), isTrue);
+    expect(service.isFeedEnabled(cbs, {}), isTrue);
+    expect(service.isFeedEnabled(npr, {}), isFalse);
+    expect(service.isFeedEnabled(wired, {wired.url: false}), isFalse);
+    expect(service.isFeedEnabled(npr, {npr.url: true}), isTrue);
+  });
 
   test('oversized responses are discarded', () async {
     final client = MockClient((_) async => http.Response('0123456789', 200));

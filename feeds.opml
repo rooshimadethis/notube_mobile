@@ -21,6 +21,19 @@
 		<outline text="Hacker News" title="Hacker News" enabled="true" type="rss" xmlUrl="https://news.ycombinator.com/rss" category="Startup"/>
 		<outline text="The Verge" title="The Verge" enabled="true" type="rss" xmlUrl="http://www.theverge.com/rss/full.xml" category="Tech News"/>
 		<outline text="TechCrunch" title="TechCrunch" enabled="true" type="rss" xmlUrl="https://techcrunch.com/feed/" category="Tech News"/>
+		<outline text="WIRED" title="WIRED" enabled="true" type="rss" xmlUrl="https://www.wired.com/feed/rss" category="Tech News"/>
+		<outline text="MIT Technology Review" title="MIT Technology Review" enabled="true" type="rss" xmlUrl="https://www.technologyreview.com/feed/" category="Tech News"/>
+		<outline text="IEEE Spectrum" title="IEEE Spectrum" enabled="true" type="rss" xmlUrl="https://spectrum.ieee.org/feeds/feed.rss" category="Tech News"/>
+		<outline text="404 Media" title="404 Media" enabled="true" type="rss" xmlUrl="https://www.404media.co/rss/" category="Tech News"/>
+		<outline text="9to5Google" title="9to5Google" enabled="true" type="rss" xmlUrl="https://9to5google.com/feed/" category="Tech News"/>
+		<outline text="Rest of World" title="Rest of World" enabled="true" type="rss" xmlUrl="https://restofworld.org/feed/latest/" category="Tech News"/>
+		<outline text="Platformer" title="Platformer" enabled="true" type="rss" xmlUrl="https://www.platformer.news/rss/" category="Tech News"/>
+		<outline text="Simon Willison" title="Simon Willison" enabled="true" type="rss" xmlUrl="https://simonwillison.net/atom/everything/" category="Engineering blogs"/>
+		<outline text="Le Monde in English - International" title="Le Monde in English - International" enabled="true" type="rss" xmlUrl="https://www.lemonde.fr/en/international/rss_full.xml" category="News"/>
+		<outline text="ProPublica" title="ProPublica" enabled="true" type="rss" xmlUrl="https://www.propublica.org/feeds/propublica/main" category="News"/>
+		<outline text="CBS News" title="CBS News" enabled="true" type="rss" xmlUrl="https://www.cbsnews.com/latest/rss/main" category="News"/>
+		<outline text="ABC News" title="ABC News" enabled="true" type="rss" xmlUrl="https://abcnews.com/abcnews/topstories" category="News"/>
+		<outline text="THE CITY" title="THE CITY" enabled="true" type="rss" xmlUrl="https://www.thecityreporter.nyc/feed/" category="News"/>
 		<outline text="Product Hunt — The best new products, every day" title="Product Hunt — The best new products, every day" enabled="true" type="rss" xmlUrl="http://www.producthunt.com/feed" category="Products &amp; Ideas"/>
 		<outline text="The Pragmatic Engineer" title="The Pragmatic Engineer" enabled="true" type="rss" xmlUrl="https://blog.pragmaticengineer.com/rss/" category="Engineering blogs"/>
 		<outline text="Google AI Blog" title="Google AI Blog" enabled="true" type="rss" xmlUrl="http://googleresearch.blogspot.com/atom.xml" category="Machine Learning"/>
