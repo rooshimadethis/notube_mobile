@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../app_theme.dart';
 import '../models/feed_item.dart';
 import '../models/saved_article.dart';
 import '../services/auth_service.dart';
@@ -924,7 +925,8 @@ class _FeedScreenState extends State<FeedScreen> {
               style: Theme.of(context).textTheme.titleSmall,
             ),
           ),
-          for (final item in recent)
+          for (final (index, item) in recent.indexed) ...[
+            if (index > 0) const Divider(height: 2, indent: 16, endIndent: 16),
             ListTile(
               dense: true,
               title: Text(
@@ -935,6 +937,7 @@ class _FeedScreenState extends State<FeedScreen> {
               trailing: const Icon(Icons.chevron_right),
               onTap: () => _openArticleView(item.url, item.title),
             ),
+          ],
         ],
       ),
     );
@@ -946,9 +949,7 @@ class _FeedScreenState extends State<FeedScreen> {
       decoration: BoxDecoration(
         color: colors.surfaceContainerLow,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: colors.outlineVariant.withValues(alpha: 0.6),
-        ),
+        border: Border.fromBorderSide(appOutline(colors)),
       ),
       padding: const EdgeInsets.fromLTRB(10, 12, 10, 4),
       child: Column(

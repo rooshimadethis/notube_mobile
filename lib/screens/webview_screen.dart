@@ -310,7 +310,6 @@ class _WebViewScreenState extends State<WebViewScreen> {
               fillColor: colors.surfaceContainer,
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(20),
-                borderSide: BorderSide.none,
               ),
               hintText: 'Search or enter URL',
             ),
@@ -340,6 +339,11 @@ class _WebViewScreenState extends State<WebViewScreen> {
             onPressed: () => Navigator.of(context).pop(),
           ),
           actions: [
+            IconButton(
+              tooltip: 'Toggle archive link',
+              icon: const Icon(Icons.archive),
+              onPressed: _toggleArchive,
+            ),
             PopupMenuButton<String>(
               icon: const Icon(Icons.more_vert),
               onSelected: (value) async {
@@ -356,18 +360,12 @@ class _WebViewScreenState extends State<WebViewScreen> {
                       debugPrint('Could not launch $uri: $e');
                     }
                   }
-                } else if (value == 'toggle_archive') {
-                  await _toggleArchive();
                 }
               },
               itemBuilder: (context) => [
                 const PopupMenuItem(
                   value: 'open_external',
                   child: Text('Open in external browser'),
-                ),
-                const PopupMenuItem(
-                  value: 'toggle_archive',
-                  child: Text('Toggle archive link'),
                 ),
               ],
             ),

@@ -51,7 +51,6 @@ class _GratitudeJournalScreenState extends State<GratitudeJournalScreen> {
                       fillColor: colors.surfaceContainer,
                       border: OutlineInputBorder(
                         borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
                       ),
                       contentPadding: const EdgeInsets.all(16),
                     ),

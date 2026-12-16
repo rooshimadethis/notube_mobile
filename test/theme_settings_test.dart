@@ -6,6 +6,43 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  test('both themes keep solid outlines visible on app surfaces', () {
+    for (final brightness in Brightness.values) {
+      final theme = buildAppTheme(brightness);
+      final colors = theme.colorScheme;
+      final cardBorder =
+          (theme.cardTheme.shape! as RoundedRectangleBorder).side;
+
+      expect(cardBorder.width, 2);
+      expect(cardBorder.color.a, 1);
+      for (final background in [
+        colors.surface,
+        colors.surfaceContainerLow,
+        colors.surfaceContainer,
+        colors.surfaceContainerHigh,
+      ]) {
+        final luminances = [
+          cardBorder.color.computeLuminance(),
+          background.computeLuminance(),
+        ]..sort();
+        expect(
+          (luminances.last + 0.05) / (luminances.first + 0.05),
+          greaterThan(3),
+        );
+      }
+
+      final fields = theme.inputDecorationTheme;
+      for (final border in [
+        fields.outlineBorder,
+        fields.activeIndicatorBorder,
+      ]) {
+        final stateBorder = border! as WidgetStateBorderSide;
+        expect(stateBorder.resolve({}), cardBorder);
+        expect(stateBorder.resolve({WidgetState.focused})!.width, 3);
+      }
+    }
+  });
+
   testWidgets('defaults to light and saves either choice from Settings', (
     tester,
   ) async {
