@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:notube_mobile/models/saved_article.dart';
 import 'package:notube_mobile/screens/home_screen.dart';
 import 'package:notube_mobile/services/auth_service.dart';
 import 'package:notube_mobile/services/firestore_service.dart';
@@ -37,7 +38,15 @@ class TestAuth extends Fake implements AuthService {
 
 class TestFirestore extends Fake implements FirestoreService {
   final requests = <String, Completer<List<Alternative>?>>{};
+  final savedArticles = <(String, SavedArticle)>[];
+  bool failArticleSave = false;
   int initializations = 0;
+
+  @override
+  Future<void> saveArticle(String userId, SavedArticle article) async {
+    if (failArticleSave) throw StateError('Unavailable');
+    savedArticles.add((userId, article));
+  }
 
   @override
   Future<List<Alternative>?> getUserAlternatives(String userId) =>
@@ -65,10 +74,6 @@ void main() {
     auth = TestAuth();
     cloud = TestFirestore();
     final sharing = ReceiveSharingIntent.instance;
-    ReceiveSharingIntent.setMockValues(
-      initialMedia: [],
-      mediaStream: const Stream.empty(),
-    );
     addTearDown(() {
       ReceiveSharingIntent.instance = sharing;
     });
@@ -79,7 +84,13 @@ void main() {
     required String? userId,
     required String? lastSynced,
     required List<Alternative> local,
+    List<SharedMediaFile> initialMedia = const [],
+    Stream<List<SharedMediaFile>> mediaStream = const Stream.empty(),
   }) async {
+    ReceiveSharingIntent.setMockValues(
+      initialMedia: initialMedia,
+      mediaStream: mediaStream,
+    );
     SharedPreferences.setMockInitialValues({
       'showGratitudeJournal': false,
       'localItems': jsonEncode(
@@ -102,6 +113,80 @@ void main() {
     await tester.pump();
     return prefs;
   }
+
+  const sharedUrl = 'https://www.example.com/story';
+  final sharedLink = SharedMediaFile(path: sharedUrl, type: SharedMediaType.text);
+  final titledShare = SharedMediaFile(
+    path: 'A good story - $sharedUrl',
+    type: SharedMediaType.text,
+  );
+
+  testWidgets('a launch share saves the article to the signed-in list', (
+    tester,
+  ) async {
+    final prefs = await openSavedSites(
+      tester,
+      userId: 'reader',
+      lastSynced: 'reader',
+      local: [],
+      initialMedia: [titledShare],
+    );
+    cloud.requests['reader']!.complete([]);
+    await tester.pumpAndSettle();
+    expect(find.text('Add to Sites'), findsOneWidget);
+    await tester.tap(find.text('Add to Saved to read'));
+    await tester.pumpAndSettle();
+
+    final (userId, article) = cloud.savedArticles.single;
+    expect(userId, 'reader');
+    expect(article.url, sharedUrl);
+    expect(article.title, 'A good story');
+    expect(article.source, 'example.com');
+    expect(article.read, isFalse);
+    expect(prefs.getString('localItems'), '[]');
+    expect(find.text('Article saved to read'), findsOneWidget);
+  });
+
+  testWidgets('a share to the running app opens the prefilled site dialog', (
+    tester,
+  ) async {
+    final shares = StreamController<List<SharedMediaFile>>();
+    addTearDown(shares.close);
+    await openSavedSites(
+      tester,
+      userId: null,
+      lastSynced: null,
+      local: [],
+      mediaStream: shares.stream,
+    );
+    shares.add([titledShare]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to Sites'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Add Alternative'), findsOneWidget);
+    expect(find.text(sharedUrl), findsOneWidget);
+    expect(find.text('A good story'), findsOneWidget);
+    expect(cloud.savedArticles, isEmpty);
+  });
+
+  testWidgets('an unsuccessful article save reports failure', (tester) async {
+    cloud.failArticleSave = true;
+    await openSavedSites(
+      tester,
+      userId: 'reader',
+      lastSynced: 'reader',
+      local: [],
+      initialMedia: [sharedLink],
+    );
+    cloud.requests['reader']!.complete([]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Add to Saved to read'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Couldn’t save the article'), findsOneWidget);
+    expect(cloud.savedArticles, isEmpty);
+  });
 
   testWidgets('a stored empty list survives loading while signed out', (
     tester,

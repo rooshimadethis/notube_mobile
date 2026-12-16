@@ -151,6 +151,26 @@ class FirestoreService {
     return parseSavedArticles(doc.data()?['savedArticles']);
   }
 
+  Future<void> saveArticle(String userId, SavedArticle article) async {
+    final doc = _db.collection('users').doc(userId);
+    // Read and replace in one transaction so concurrent extension saves survive.
+    await _db.runTransaction((transaction) async {
+      final snapshot = await transaction.get(doc);
+      final existing = parseSavedArticles(snapshot.data()?['savedArticles']);
+      final current = existing.where((item) => item.url != article.url);
+      final unread = [article, ...current.where((item) => !item.read)];
+      final read = current.where((item) => item.read);
+      // Match the extension's retention rule: only read articles can be pruned.
+      final readSlots = unread.length < 200 ? 200 - unread.length : 0;
+      transaction.set(doc, {
+        'savedArticles': [...unread, ...read.take(readSlots)]
+            .map((item) => item.toMap())
+            .toList(),
+        'lastUpdated': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    });
+  }
+
   Future<void> setSavedArticleRead(
     String userId,
     String url,

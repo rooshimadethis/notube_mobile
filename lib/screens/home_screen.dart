@@ -8,6 +8,7 @@ import 'dart:developer' as developer;
 import 'package:flutter/services.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:notube_shared/alternative.pb.dart';
+import '../models/saved_article.dart';
 import '../services/auth_service.dart';
 import '../services/firestore_service.dart';
 import '../widgets/alternative_card.dart';
@@ -15,6 +16,8 @@ import '../widgets/add_alternative_dialog.dart';
 import 'login_screen.dart';
 import 'gratitude_journal_screen.dart';
 import 'settings_screen.dart';
+
+enum _ShareDestination { sites, readingList }
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, this.isActive = true});
@@ -41,25 +44,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _authSubscription = context.read<AuthService>().user.listen((_) {
       _loadData();
     });
-    
-    // Listen for shared text (URLs)
-    _intentDataStreamSubscription = ReceiveSharingIntent.instance.getMediaStream().listen((List<SharedMediaFile> value) {
-      if (mounted && value.isNotEmpty) {
-        // For text/url shares, the content is often in the path
-        final item = value.first;
-        _handleSharedText(item.path, item.message);
-      }
-    }, onError: (err) {
-      developer.log("getLinkStream error: $err");
-    });
 
-    // Handle initial shared text
-    ReceiveSharingIntent.instance.getInitialMedia().then((List<SharedMediaFile> value) {
-      if (value.isNotEmpty && mounted) {
-        final item = value.first;
-        _handleSharedText(item.path, item.message);
-      }
-    });
+    final sharing = ReceiveSharingIntent.instance;
+    _intentDataStreamSubscription = sharing.getMediaStream().listen(
+      _handleSharedMedia,
+      onError: (Object error) =>
+          developer.log('Share stream failed', error: error),
+    );
+    sharing.getInitialMedia()
+        .then((media) async {
+          if (media.isEmpty || !mounted) return;
+          final item = media.first;
+          // Capture the link before clearing the launch share so it cannot replay.
+          await sharing.reset();
+          if (mounted) await _handleSharedText(item.path, item.message);
+        })
+        .catchError((Object error) {
+          developer.log('Could not receive launch share', error: error);
+        });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkGratitudeJournal();
@@ -360,27 +362,93 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _handleSharedText(String text, [String? subject]) {
-    developer.log("Shared text received: $text, subject: $subject");
-    String url = text;
-    String title = subject ?? '';
-    
-    // Attempt to extract URL if mixed with text
-    final urlRegExp = RegExp(r'https?://\S+');
-    final match = urlRegExp.firstMatch(text);
-    if (match != null) {
-      url = match.group(0)!;
-      
-      // If we didn't get a specific subject, try to parse one from the text
-      if (title.isEmpty) {
-        // Use remaining text as title, cleaning up common separators
-        title = text.replaceAll(url, '').trim();
-        if (title.endsWith('-')) title = title.substring(0, title.length - 1).trim();
-        if (title.endsWith('|')) title = title.substring(0, title.length - 1).trim();
-      }
+  void _handleSharedMedia(List<SharedMediaFile> media) {
+    if (!mounted || media.isEmpty) return;
+    final item = media.first;
+    unawaited(_handleSharedText(item.path, item.message));
+  }
+
+  Future<void> _handleSharedText(String text, String? subject) async {
+    final url = RegExp(r'https?://\S+', caseSensitive: false)
+        .firstMatch(text)
+        ?.group(0);
+    final uri = url == null ? null : Uri.tryParse(url);
+    if (url == null || uri == null || uri.host.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Share a web link to NoTube.')),
+      );
+      return;
     }
-    
-    _showAddDialog(initialUrl: url, initialTitle: title.isNotEmpty ? title : null);
+
+    final sharedTitle = subject?.trim();
+    final title = sharedTitle != null && sharedTitle.isNotEmpty
+        ? sharedTitle
+        : text
+              .replaceFirst(url, '')
+              .replaceFirst(RegExp(r'[-|]?\s*$'), '')
+              .trim();
+    final destination = await showDialog<_ShareDestination>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Save to NoTube'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, _ShareDestination.sites),
+            child: const Text('Add to Sites'),
+          ),
+          SimpleDialogOption(
+            onPressed: () =>
+                Navigator.pop(context, _ShareDestination.readingList),
+            child: const Text('Add to Saved to read'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+
+    switch (destination) {
+      case _ShareDestination.sites:
+        await _showAddDialog(initialUrl: url, initialTitle: title);
+      case _ShareDestination.readingList:
+        await _saveSharedArticle(
+          SavedArticle(
+            url: url,
+            title: title.isEmpty ? url : title,
+            description: '',
+            source: uri.host.replaceFirst(RegExp(r'^www\.'), ''),
+            savedAt: DateTime.now(),
+          ),
+        );
+      case null:
+        break;
+    }
+  }
+
+  Future<void> _saveSharedArticle(SavedArticle article) async {
+    final auth = context.read<AuthService>();
+    if (auth.currentUser == null) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+      );
+    }
+    if (!mounted) return;
+    final userId = auth.currentUser?.uid;
+    if (userId == null) return;
+
+    try {
+      await context.read<FirestoreService>().saveArticle(userId, article);
+      if (!mounted || auth.currentUser?.uid != userId) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Article saved to read')),
+      );
+    } catch (_) {
+      if (!mounted || auth.currentUser?.uid != userId) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Couldn’t save the article. Try sharing it again.'),
+        ),
+      );
+    }
   }
 
   Future<void> _showAddDialog({String? initialUrl, String? initialTitle}) async {
